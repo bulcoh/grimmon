@@ -11,7 +11,9 @@ def defaults():
             "hatched": False, "owned": [0] * 16, "grid": [EMPTY] * (SIZE * SIZE),
             "name": "", "device": None, "always_on_top": False,
             "close_to_tray": True, "tray_hint_shown": False, "setup_done": False,
-            "unseen": 0, "uid": uuid.uuid4().hex, "shape_done": False}
+            "unseen": 0, "uid": uuid.uuid4().hex, "shape_done": False,
+            "grid_click": [EMPTY] * (SIZE * SIZE), "click_on": False, "bob": False,
+            "presets": [None, None, None], "preset": 0}      # 프리셋 3칸: 쓰고 있는 칸(preset)의 그림은 grid/grid_click/click_on, 나머지 칸은 presets[i]={"g","c","on"} 에 보관
 
 def fmt_distance(cm, hatched):
     return f"{cm / 100:.2f}m" if hatched else f"{int(cm)}cm"
@@ -22,6 +24,8 @@ class Game:
         self.lock = threading.Lock()
         self.s = defaults()
         self.s.update(store.load() or {})
+        if not (isinstance(self.s.get("presets"), list) and len(self.s["presets"]) == 3): self.s["presets"] = [None, None, None]
+        self.s["preset"] = int(self.s.get("preset") or 0) % 3
         self.dirty = False
         self._win, self._wsum = collections.deque(), 0.0      # 속도 상한용: 최근 1초간 인정된 거리
 
@@ -89,12 +93,41 @@ class Game:
             keep = {k: self.s[k] for k in ("device", "always_on_top", "close_to_tray", "tray_hint_shown", "setup_done")}
             self.s = defaults(); self.s.update(keep); self.dirty = True
 
-    def placed(self):
-        c = [0] * 16
-        for v in self.s["grid"]:
-            if v >= 0:
-                c[v] += 1
+    def placed(self):                            # 기본형 + 클릭형에 쓰인 픽셀 합계
+        c = [0] * 16; act = self.s.get("preset", 0); grids = [self.s["grid"], self.s.get("grid_click") or ()]
+        for i, p in enumerate(self.s.get("presets") or ()):             # 쓰고 있지 않은 프리셋에 놓인 픽셀도 같은 풀에서 차감
+            if i != act and p: grids += [p.get("g") or (), p.get("c") or ()]
+        for gr in grids:
+            for v in gr:
+                if v >= 0:
+                    c[v] += 1
         return c
+
+    def preset_list(self):                       # 편집창용: 프리셋 3칸의 복사본 [{"base","click","on"}...]
+        n, act, out = SIZE * SIZE, self.s.get("preset", 0), []
+        fix = lambda g: list(g) if g and len(g) == n else [EMPTY] * n
+        for i in range(3):
+            p = self.s["presets"][i] if i != act else None
+            if i == act: out.append({"base": fix(self.s["grid"]), "click": fix(self.s.get("grid_click")), "on": bool(self.s.get("click_on"))})
+            else: out.append({"base": fix((p or {}).get("g")), "click": fix((p or {}).get("c")), "on": bool((p or {}).get("on"))})
+        return out
+
+    def set_presets(self, plist, active):        # 편집창 저장: 선택해 둔 프리셋이 지금 그림몬이 됨
+        with self.lock:
+            s, empty = self.s, (lambda g: all(v < 0 for v in g))
+            for i in range(3):
+                p = plist[i]
+                s["presets"][i] = None if i == active or (empty(p["base"]) and empty(p["click"])) else {"g": list(p["base"]), "c": list(p["click"]), "on": bool(p["on"])}
+            a = plist[active]; s["preset"] = active
+            s["grid"] = list(a["base"]); s["grid_click"] = list(a["click"]); s["click_on"] = bool(a["on"])
+            s["name"] = (s["name"] or "").strip() or "그림몬"
+            self.dirty = True
+
+    def set_forms(self, base, click, on):
+        with self.lock:
+            self.s["grid"] = list(base); self.s["grid_click"] = list(click); self.s["click_on"] = bool(on)
+            self.s["name"] = (self.s["name"] or "").strip() or "그림몬"
+            self.dirty = True
 
     def set_character(self, grid, name):
         with self.lock:

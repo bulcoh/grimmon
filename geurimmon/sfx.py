@@ -60,6 +60,9 @@ class Sfx:
                     self.snd[n] = sd
         except Exception as ex:
             print("sound disabled:", ex); self.paths = {}
+            try:
+                with open(os.path.join(DIR, "sound_error.txt"), "w", encoding="utf-8") as f: f.write(repr(ex))      # 소리가 안 날 때 원인 확인용
+            except Exception: pass
     def play(self, name):
         if name not in self.paths: return
         if name == "beep":                       # 연속 드래그 시 과도한 중첩 방지
