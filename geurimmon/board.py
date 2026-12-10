@@ -1,6 +1,7 @@
 import json, os, ssl
 from urllib.request import Request, urlopen
 from . import config
+from .game import to_gray
 
 def _ctx():                                   # 인증서: certifi → 맥 시스템 번들 → 기본값 순
     paths = []
@@ -17,7 +18,18 @@ def _ctx():                                   # 인증서: certifi → 맥 시�
 CTX = _ctx()
 ROOM = ""                                     # 서버 입장 키 (메뉴 '서버 입장'에서 입력, 모든 요청에 X-Room 으로 실림)
 
-def enc(grid): return "".join("." if v < 0 else "0123456789abcdef"[v] for v in grid)
+def enc(grid): return "".join("." if v < 0 else "0123456789abcdef"[to_gray(v)] for v in grid)      # 이전 버전 호환: 컬러는 가장 가까운 회색으로
+B36 = "0123456789abcdefghijklmnopqrstuvwxyz"                   # 컬러 포함 인코딩 (0~f 는 enc 와 같고 g~z 가 컬러 16~35)
+def enc2(grid): return "".join("." if v < 0 else B36[v] for v in grid)
+def dec2(s): return [-1 if c == "." else B36.find(c) for c in s]
+def has_color(g): return bool(g) and any(v >= 16 for v in g)
+def _gx(snap):                                                  # 컬러가 하나라도 있으면 [기본|클릭|게이지] 컬러 그림을 따로 보냄 (없으면 빈 값)
+    parts = [snap.get("grid"), snap.get("gridc"), snap.get("gridf")]
+    return "|".join(enc2(p) if has_color(p) else "" for p in parts) if any(has_color(p) for p in parts) else ""
+def grid_of(d):                                                 # 서버가 준 한 사람의 기본 그림 (컬러 포함 우선, 없으면 옛 필드)
+    gx = d.get("gx")
+    if isinstance(gx, str) and len(gx.split("|")[0]) == 1024: return dec2(gx.split("|")[0])
+    return dec(d["grid"])
 def dec(s): return [-1 if c == "." else int(c, 16) for c in s]
 
 def sync(snap, tab="all", submit=True):
@@ -42,7 +54,7 @@ def ping(snap):
     """내 기록을 올리고, 지금 접속 중인 친구 목록(uid,name,cm,grid)을 받는다."""
     return _post("/ping", {"uid": snap["uid"], "name": snap["name"], "cm": snap["total_cm"], "grid": enc(snap["grid"]),
                            "day": snap["day"], "today": snap["today"], "full": 1 if snap.get("full") else 0, "gauge": float(snap.get("gauge") or 0),
-                           "gridc": enc(snap["gridc"]) if snap.get("gridc") else ""}, 8)
+                           "gridc": enc(snap["gridc"]) if snap.get("gridc") else "", "gridf": enc(snap["gridf"]) if snap.get("gridf") else "", "gx": _gx(snap)}, 8)
 
 def bye(uid): _post("/bye", {"uid": uid}, 2)
 

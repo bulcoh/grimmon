@@ -1,20 +1,21 @@
-import datetime, math, os, sys, random, threading, time, webbrowser
+import datetime, hmac, json, math, os, sys, random, threading, time, webbrowser
 from PySide6.QtCore import (Qt, QTimer, QRectF, QPointF, Signal, QObject, QPropertyAnimation,
                             QParallelAnimationGroup, QEasingCurve, QVariantAnimation, QPoint, QRect)
-from PySide6.QtGui import QPainter, QColor, QPen, QImage, QPixmap, QIcon, QFontDatabase, QFont, QShortcut, QKeySequence, QGuiApplication, QPolygon, QPainterPath, QRegion, QCursor
+from PySide6.QtGui import QPainter, QColor, QPen, QImage, QPixmap, QIcon, QFontDatabase, QFont, QShortcut, QKeySequence, QGuiApplication, QPolygon, QPainterPath, QRegion, QCursor, QRadialGradient, QBrush
 from PySide6.QtWidgets import (QWidget, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
                                QMessageBox, QComboBox, QCheckBox, QLineEdit, QSystemTrayIcon, QScrollArea,
-                               QGraphicsOpacityEffect, QInputDialog, QListWidget, QSizePolicy)
+                               QGraphicsOpacityEffect, QInputDialog, QListWidget, QSizePolicy, QFileDialog)
 from PySide6.QtWidgets import QProgressDialog
-from . import config, board, fg
-from .game import PALETTE, SIZE, EMPTY, fmt_distance
+from . import config, board, fg, store, autostart
+from .game import PALETTE, SIZE, EMPTY, FULL_COST, fmt_distance, COLORS, NPIX
 from .devices import DEVICE_DB, SCREEN, OTHER
-from .lore import LORE
+from .lore import LORE, LORE_COLOR
 from .sfx import Sfx
 from .sprites import EGG_IDLE, SPRITE_GRAYS, SHAPES, BASE_COLOR, sprite_image
 
 W, H = 220, 320
 MOD = "Cmd" if sys.platform == "darwin" else "Ctrl"
+ALT = "Opt" if sys.platform == "darwin" else "Alt"
 GH = 244        # 거리를 누르면 홈이 내려가는 높이 (그래프 영역)
 TAIL, PET_ANCH, LW = 10, 50, 270   # 말풍선 꼬리 높이 / 캐릭터 창 맨 위에서 꼬리 끝까지의 거리
 STYLE = """
@@ -27,7 +28,7 @@ QWidget { color:#e6e6e6; }
 QLabel { background:transparent; }
 QPushButton { background:#2a2a2a; border:1px solid #555; padding:3px 8px; }
 QPushButton:hover { background:#383838; }
-QPushButton#mi { text-align:center; padding:6px 14px; border:none; background:transparent; }
+QPushButton#mi { text-align:center; padding:3px 14px; border:none; background:transparent; }
 QPushButton#mi:hover { background:#2c2c2c; }
 QPushButton#back { border:none; background:transparent; font-size:22px; padding:0; }
 QComboBox, QLineEdit { background:#2a2a2a; border:1px solid #555; padding:2px 4px; }
@@ -43,6 +44,9 @@ def tail_pts(w, h):                                # 말꼬리: 오른쪽 1/3 �
 
 def top_flags():                                 # 테두리 없는 항상-위 창 (윈도우는 작업표시줄 아이콘 숨김)
     return Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint | (Qt.Tool if sys.platform == "win32" else Qt.Widget)
+
+def msgbox(parent, icon, title, text, buttons=QMessageBox.Ok):       # 메인창이 항상 위라서 안내 창도 항상 위로 띄움 (안 그러면 설정창 뒤에 가려져 누를 수 없음)
+    b = QMessageBox(icon, title, text, buttons, parent); b.setWindowFlag(Qt.WindowStaysOnTopHint, True); return b.exec()
 
 def float_all_spaces(w):                         # 맥: 모든 데스크톱 + 전체화면 앱 위에도 표시
     if sys.platform != "darwin": return
@@ -62,8 +66,11 @@ def load_theme(app):
     f = QFont(fam[0] if fam else app.font().family()); f.setPixelSize(16); f.setStyleStrategy(QFont.NoAntialias)
     app.setFont(f); app.setWindowIcon(egg_icon())
 
-def gray(i): v = PALETTE[i]; return QColor(v, v, v)
-def fg_for(i): return "#000" if PALETTE[i] >= 128 else "#fff"
+def gray(i):                                  # 픽셀 색 (0~15 흑백, 16~35 컬러)
+    if i >= 16: return QColor(COLORS[i - 16])
+    v = PALETTE[i]; return QColor(v, v, v)
+def fg_for(i):
+    c = gray(i); return "#000" if 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() >= 128 else "#fff"
 def clamp(x): return max(0.0, min(1.0, x))
 def ease_out(x): return 1 - (1 - x) ** 3
 def ease_in(x): return x ** 3
@@ -152,7 +159,7 @@ class Bus(QObject):
 class CharView(QWidget):
     clicked = Signal()
     def __init__(self, game, parent):
-        super().__init__(parent); self.game = game; self._g = None; self._img = None; self._egg = sprite_image(EGG_IDLE); self.wig = self.cform = -10.0; self._ol = self._cg = self._cimg = self._col = None; self._hit = None
+        super().__init__(parent); self.game = game; self._g = None; self._img = None; self._egg = sprite_image(EGG_IDLE); self.wig = self.cform = -10.0; self._ol = self._cg = self._cimg = self._col = None; self._fg = self._fimg = self._fol = None; self._hit = None
     def mousePressEvent(self, e): self.clicked.emit()
     def hit(self, x, y):                                  # 캐릭터 픽셀 위인가 (그림자·빈 곳은 False)
         h = self._hit
@@ -189,6 +196,10 @@ class CharView(QWidget):
         if s.get("click_on") and t - self.cform < 1.0 and any(v >= 0 for v in gcl):          # 클릭형: 클릭하고 1초 동안만
             if gcl is not self._cg: self._cg, self._cimg, self._col = gcl, grid_image(gcl), outline_image(gcl)
             img, ol, hg = self._cimg, self._col, gcl
+        elif s.get("full_on") and s.get("gift_ready") and any(v >= 0 for v in (s.get("grid_full") or ())):                 # 게이지가 꽉 찬 동안의 모습
+            gf = s["grid_full"]
+            if gf is not self._fg: self._fg, self._fimg, self._fol = gf, grid_image(gf), outline_image(gf)
+            img, ol, hg = self._fimg, self._fol, gf
         rc = QRectF((w - 32 * sc) // 2 + bx, h - 8 + by - ih, 32 * sc, ih); draw_outline(p, rc, ol); p.drawImage(rc, img); self._hit = (rc, hg, ol)
 
 # ---------------- 픽셀 게이지 ----------------
@@ -252,17 +263,24 @@ class ClaimOverlay(QWidget):
     done = Signal(); absorbing = Signal()
     TOK, GAP = 26, 30
     def __init__(self, parent):
-        super().__init__(parent); self.hide(); self.colors = []
+        super().__init__(parent); self.hide(); self.colors = []; self.lin = False; self.T2 = 0.4
         self.timer = QTimer(self); self.timer.timeout.connect(self.tick)
     def start(self, colors, src, dst):          # 게이지 위 한 줄로 좌르륵
-        pw, ph = self.parent().width(), self.parent().height(); self.setGeometry(0, 0, pw, ph); self.colors = colors; self.src = QPointF(src); self.dst = QPointF(dst)
+        pw, ph = self.parent().width(), self.parent().height(); self.setGeometry(0, 0, pw, ph); self.colors = colors; self.src = QPointF(src); self.dst = QPointF(dst); self.lin = False
         n = len(colors); y = self.src.y() - 30
         self.tg = [QPointF(pw / 2 + (j - (n - 1) / 2) * self.GAP, y) for j in range(n)]
         self.t, self.phase = 0.0, 0; self.raise_(); self.show(); self.timer.start(16)
+    def absorb_from(self, colors, src, dst):    # 이미 지급된 픽셀을 src 에서 바로 캐릭터로 좌르륵 (마계제단 소환 뒤)
+        pw, ph = self.parent().width(), self.parent().height(); self.setGeometry(0, 0, pw, ph); self.colors = list(colors); self.src = QPointF(src); self.dst = QPointF(dst)
+        self.tg = [QPointF(src) for _ in colors]; self.lin = True; d = self.dst - self.src; self.T2 = max(0.15, math.hypot(d.x(), d.y()) / 1000.0)      # 일정한 속도의 직선 (멈췄다 가는 느낌 없이)
+        self.t, self.phase = 0.0, 2; self.raise_(); self.show(); self.timer.start(16); self.absorbing.emit()
+    def absorb_now(self):                       # 떠 있는 픽셀을 바로 흡수 (다른 친구 게이지를 누를 때)
+        if self.timer.isActive() and self.phase < 2: self.phase, self.t = 2, 0.0; self.absorbing.emit()
     def tick(self):
         self.t += 0.016; n = len(self.colors)
+        if self.phase == 1 and self.t >= 8.0: self.phase, self.t = 2, 0.0; self.absorbing.emit()      # 안 눌러도 8초 뒤 자동 흡수 (자리 비움으로 busy 가 계속 남아 눌러준 게이지가 안 터지던 문제)
         if self.phase == 0 and self.t >= 0.05 * n + 0.3: self.phase, self.t = 1, 0.0
-        if self.phase == 2 and self.t > 0.05 * n + 0.4: self.timer.stop(); self.hide(); self.done.emit(); return
+        if self.phase == 2 and self.t > (self.T2 + 0.02 if self.lin else 0.05 * n + 0.4): self.timer.stop(); self.hide(); self.done.emit(); return
         self.update()
     def mousePressEvent(self, e):
         if self.phase == 1: self.phase, self.t = 2, 0.0; self.absorbing.emit()   # 누르면 캐릭터에게 좌르륵
@@ -274,11 +292,11 @@ class ClaimOverlay(QWidget):
                 if self.t < 0.05 * i: continue
                 k = ease_out(clamp((self.t - 0.05 * i) / 0.3)); pos = self.src + (tg - self.src) * k; size = 4 + (self.TOK - 4) * k
             elif self.phase == 1: pos, size = tg, self.TOK
+            elif self.lin: k = clamp(self.t / self.T2); pos = self.src + (self.dst - self.src) * k; size = self.TOK * (1 - max(0.0, (k - 0.6) / 0.4))
             else: k = ease_in(clamp((self.t - 0.05 * i) / 0.4)); pos = tg + (self.dst - tg) * k; size = self.TOK * (1 - k)
             if size < 1: continue
             r = QRectF(pos.x() - size / 2, pos.y() - size / 2, size, size)
             p.setPen(QPen(QColor("#999"), 1)); p.setBrush(gray(c)); p.drawRect(r)
-            if size >= 22: p.setPen(QColor(fg_for(c))); p.drawText(r, Qt.AlignCenter, str(c + 1))   # 몇 번 색인지
 
 class ShapePicker(QWidget):                    # 부화 직후 단 한 번, 처음 모양 고르기
     picked = Signal(str)
@@ -348,20 +366,54 @@ class GridCanvas(QWidget):
         if ed.back:                                                                          # 백라이팅: 반대 상태(기본↔클릭)의 그림이 옅게 비침
             for i, v in enumerate(ed.g["click" if ed.tab == "base" else "base"]):
                 if v >= 0: col = gray(v); col.setAlpha(28); p.fillRect((i % SIZE) * c, (i // SIZE) * c, c, c, col)
+        if ed.outline:                                                                       # 칠한 칸의 바깥 테두리: 경계선 위에 굵게 그린 뒤 칠한 칸을 위에 덮어서, 선이 안쪽은 침범하지 않고 밖으로만 2px 나옴 (붙어 있는 칸끼리는 한 덩어리)
+            g = ed.grid; pen = QPen(QColor("#3E5EB5"), 10); pen.setCapStyle(Qt.SquareCap); p.setPen(pen)
+            full = lambda x, y: 0 <= x < SIZE and 0 <= y < SIZE and g[y * SIZE + x] >= 0
+            for i, v in enumerate(g):
+                if v < 0: continue
+                x, y = i % SIZE, i // SIZE; x0, y0, x1, y1 = x * c, y * c, (x + 1) * c, (y + 1) * c
+                if not full(x, y - 1): p.drawLine(x0, y0, x1, y0)
+                if not full(x, y + 1): p.drawLine(x0, y1, x1, y1)
+                if not full(x - 1, y): p.drawLine(x0, y0, x0, y1)
+                if not full(x + 1, y): p.drawLine(x1, y0, x1, y1)
         for i, v in enumerate(ed.grid):
             if v >= 0: p.fillRect((i % SIZE) * c, (i // SIZE) * c, c, c, gray(v))
         p.setPen(QPen(QColor(255, 255, 255, 20)))                                          # 그리드
         for k in range(SIZE + 1): p.drawLine(k * c, 0, k * c, SIZE * c); p.drawLine(0, k * c, SIZE * c, k * c)
         f = p.font(); f.setPixelSize(14); p.setFont(f); p.setPen(QColor(255, 255, 255, 60))      # 정품 인증 안내문처럼 은은하게
-        p.drawText(QRectF(10, 8, 320, 120), Qt.AlignLeft | Qt.AlignTop, f"{MOD}+Z  실행취소\n{MOD}+Y  다시실행\n{MOD}+Backspace  전체 비우기\n{MOD}+L  백라이팅\n{MOD}+C  전체 복사\n{MOD}+V  전체 붙여넣기")
+        p.drawText(QRectF(10, 8, 320, 170), Qt.AlignLeft | Qt.AlignTop, f"{MOD}+Z  실행취소\n{MOD}+Y  다시실행\n{MOD}+Backspace  전체 비우기\n{MOD}+L  백라이팅\n{MOD}+C  전체 복사\n{MOD}+V  전체 붙여넣기\nTab  아웃라인\n{ALT}  스포이드\nShift  전체 이동")
         if self.note: p.setPen(QColor(255, 255, 255, 210)); p.drawText(QRectF(10, SIZE * c - 30, 320, 22), Qt.AlignLeft | Qt.AlignBottom, self.note)
     def _apply(self, e, erase):
         x, y = int(e.position().x()) // self.CELL, int(e.position().y()) // self.CELL
         if 0 <= x < SIZE and 0 <= y < SIZE and self.ed.set_cell(y * SIZE + x, erase): self.update()
-    def mousePressEvent(self, e): self.ed.begin(); self._apply(e, e.button() == Qt.RightButton)
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and (e.modifiers() & Qt.ShiftModifier) and not (e.modifiers() & Qt.AltModifier):      # Shift+드래그: 그림 전체를 한 번에 이동 (그림이 캔버스 밖으로 나가지 않는 범위까지만)
+            ed = self.ed; cells = [i for i, v in enumerate(ed.grid) if v >= 0]
+            if not cells: return
+            xs, ys = [i % SIZE for i in cells], [i // SIZE for i in cells]
+            self._mv = {"x0": int(e.position().x()) // self.CELL, "y0": int(e.position().y()) // self.CELL, "base": list(ed.grid), "dx": 0, "dy": 0, "lim": (-min(xs), SIZE - 1 - max(xs), -min(ys), SIZE - 1 - max(ys))}
+            ed.begin(); self.setCursor(Qt.SizeAllCursor); return
+        if e.button() == Qt.LeftButton and (e.modifiers() & Qt.AltModifier):            # 스포이드: Alt(맥 Option)+클릭 = 그 칸의 색을 팔레트에서 누른 것과 같음
+            x, y = int(e.position().x()) // self.CELL, int(e.position().y()) // self.CELL; self._eye = True
+            if 0 <= x < SIZE and 0 <= y < SIZE and self.ed.grid[y * SIZE + x] >= 0: self.ed.pick(self.ed.grid[y * SIZE + x])
+            return
+        self._eye = False; self.ed.begin(); self._apply(e, e.button() == Qt.RightButton)
+    def _move_all(self, e):
+        m = self._mv; l, r, u, d = m["lim"]
+        dx = max(l, min(r, int(e.position().x()) // self.CELL - m["x0"])); dy = max(u, min(d, int(e.position().y()) // self.CELL - m["y0"]))
+        if (dx, dy) == (m["dx"], m["dy"]): return
+        m["dx"], m["dy"] = dx, dy; new = [EMPTY] * (SIZE * SIZE)
+        for i, v in enumerate(m["base"]):
+            if v >= 0: new[(i // SIZE + dy) * SIZE + (i % SIZE + dx)] = v
+        self.ed.grid[:] = new; self.update()                          # 같은 리스트를 제자리에서 바꿔서 저장/실행취소와 그대로 이어짐
     def mouseMoveEvent(self, e):
-        if e.buttons(): self._apply(e, bool(e.buttons() & Qt.RightButton))
-    def mouseReleaseEvent(self, e): self.ed.end()
+        if getattr(self, "_mv", None): self._move_all(e); return
+        if e.buttons() and not getattr(self, "_eye", False): self._apply(e, bool(e.buttons() & Qt.RightButton))      # 스포이드로 누른 채 움직일 땐 칠하지 않음
+    def mouseReleaseEvent(self, e):
+        if getattr(self, "_mv", None): self._mv = None; self.ed.end(); self.ed.cursor_refresh(); return      # 전체 이동도 실행취소 한 번으로 되돌려짐
+        if getattr(self, "_eye", False): self._eye = False; return
+        self.ed.end()
+    def enterEvent(self, e): self.ed.cursor_refresh()
 
 class ToggleSwitch(QWidget):                         # ON / OFF 스위치
     toggled = Signal(bool)
@@ -374,12 +426,25 @@ class ToggleSwitch(QWidget):                         # ON / OFF 스위치
         f = p.font(); f.setPixelSize(13); p.setFont(f); p.setPen(QColor("#1E1E1E" if self.on else "#9a9a9a"))
         p.drawText(QRectF(2, 0, w - kw - 4, h) if self.on else QRectF(kw + 2, 0, w - kw - 4, h), Qt.AlignCenter, "ON" if self.on else "OFF")
 
-class TabButton(QPushButton):                         # 성형창 상단 탭 (클릭 탭 안에는 ON/OFF 스위치)
+def draw_lock(p, x, y, col):                          # 자물쇠 아이콘 (14x16 영역의 좌상단 x, y)
+    p.save(); p.setRenderHint(QPainter.Antialiasing); p.setPen(QPen(col, 2)); p.setBrush(Qt.NoBrush)
+    p.drawArc(QRectF(x + 2.5, y, 9, 10), 0, 180 * 16); p.drawLine(QPointF(x + 2.5, y + 5), QPointF(x + 2.5, y + 8)); p.drawLine(QPointF(x + 11.5, y + 5), QPointF(x + 11.5, y + 8))
+    p.setPen(Qt.NoPen); p.setBrush(col); p.drawRoundedRect(QRectF(x, y + 7, 14, 9), 2, 2); p.restore()
+
+class TabButton(QPushButton):                         # 성형창 상단 탭 (클릭/게이지 탭 안에는 ON/OFF 스위치). 글씨는 스위치 자리를 뺀 나머지 칸의 가운데에 직접 그려서 서로 안 겹침
     def __init__(self, text, switch=False):
-        super().__init__(text); self.sw = ToggleSwitch(self) if switch else None
+        super().__init__(); self.label = text; self.sel = False; self.locked = False; self.sw = ToggleSwitch(self) if switch else None
     def resizeEvent(self, e):
         super().resizeEvent(e)
         if self.sw: self.sw.move(self.width() - self.sw.width() - 8, (self.height() - self.sw.height()) // 2)
+    def paintEvent(self, e):
+        super().paintEvent(e); p = QPainter(self); p.setFont(self.font())
+        right = (self.sw.width() + 12) if (self.sw and self.sw.isVisible()) else 0
+        r = QRectF(0, 0, self.width() - right, self.height()); col = QColor("#6a6a6a" if self.locked else "#1E1E1E" if self.sel else "#e6e6e6"); p.setPen(col)
+        if self.locked:                                   # 잠긴 탭: 회색 글씨 + 자물쇠
+            tw = p.fontMetrics().horizontalAdvance(self.label); x0 = r.center().x() - (14 + 6 + tw) / 2
+            draw_lock(p, x0, (self.height() - 16) / 2, col); p.drawText(QRectF(x0 + 20, 0, tw + 4, self.height()), Qt.AlignLeft | Qt.AlignVCenter, self.label)
+        else: p.drawText(r, Qt.AlignCenter, self.label)
 
 class PresetButton(QPushButton):                      # 성형창 프리셋 칸: 선택된 칸은 채워지고 나머지는 빈 둥근 네모 (모서리 곡률은 ON/OFF 스위치와 같은 계열)
     def __init__(self, i):
@@ -390,15 +455,63 @@ class PresetButton(QPushButton):                      # 성형창 프리셋 칸:
         else: p.setPen(QPen(QColor("#8a8a8a"), 2)); p.setBrush(QColor("#2c2c2c") if self.underMouse() else Qt.NoBrush)
         p.drawRoundedRect(r, 6, 6)
 
+class _PickBtn(QPushButton):                          # 정사각형 픽셀 버튼: 왼쪽 클릭 +1 / 오른쪽 클릭 -1 (누르고 있으면 계속 반복)
+    step = Signal(int)
+    def __init__(self):
+        super().__init__(); self._t = QTimer(self); self._t.timeout.connect(self._rep); self._d = 0; self.setFixedSize(56, 56)
+    def mousePressEvent(self, e):
+        if e.button() not in (Qt.LeftButton, Qt.RightButton): return
+        self._d = 1 if e.button() == Qt.LeftButton else -1; self.step.emit(self._d); self._t.start(350)
+    def _rep(self): self._t.setInterval(45); self.step.emit(self._d)
+    def mouseReleaseEvent(self, e): self._t.stop()
+
+class PickStack(QWidget):                             # 고른 픽셀을 작은 네모로 왼쪽→오른쪽으로 쌓아 보여줌
+    S, GAP = 8, 1
+    def __init__(self, cost):
+        super().__init__(); self.order = []; self.setFixedSize(cost * (self.S + self.GAP) + 3, self.S + 4)
+    def paintEvent(self, _):
+        p = QPainter(self); p.setPen(QPen(QColor("#444"), 1)); p.setBrush(Qt.NoBrush); p.drawRect(0, 0, self.width() - 1, self.height() - 1)
+        for k, c in enumerate(self.order): p.setPen(QPen(QColor("#000000"), 1)); p.setBrush(gray(c)); p.drawRect(2 + k * (self.S + self.GAP), 2, self.S - 1, self.S - 1)
+
+class BuyFullDialog(QDialog):                         # 게이지 상태 구매: 쓸 픽셀(색)을 직접 고름
+    def __init__(self, avail, cost, parent=None):
+        super().__init__(parent); self.setWindowFlag(Qt.WindowStaysOnTopHint, True); self.setWindowTitle("게이지 상태 구매")
+        self.avail, self.cost, self.pick = list(avail), cost, [0] * 16
+        lay = QVBoxLayout(self); lay.setSpacing(10)
+        t = QLabel(f"{cost} 픽셀이 필요해요."); t.setAlignment(Qt.AlignCenter); lay.addWidget(t)
+        g = QGridLayout(); g.setSpacing(6); self.btns = []
+        for i in range(16):
+            b = _PickBtn(); b.step.connect(lambda d, i=i: self.bump(i, d)); g.addWidget(b, i // 8, i % 8); self.btns.append(b)
+        lay.addLayout(g)
+        row = QHBoxLayout(); row.setSpacing(8); row.addStretch(); self.stack = PickStack(cost); self.cnt = QLabel(); self.cnt.setMinimumWidth(52)
+        row.addWidget(self.stack); row.addWidget(self.cnt); row.addStretch(); lay.addLayout(row)
+        bt = QHBoxLayout(); no = QPushButton("취소"); no.setFixedHeight(30); no.clicked.connect(self.reject)
+        self.ok = QPushButton("구매"); self.ok.setFixedHeight(30); self.ok.clicked.connect(self.accept); bt.addWidget(no, 1); bt.addWidget(self.ok, 1); lay.addLayout(bt); self.refresh()
+    def bump(self, i, d):
+        o = self.stack.order
+        if d > 0:
+            if self.pick[i] >= self.avail[i] or len(o) >= self.cost: return
+            self.pick[i] += 1; o.append(i)
+        else:
+            if self.pick[i] <= 0: return
+            self.pick[i] -= 1; o.pop(len(o) - 1 - o[::-1].index(i))
+        self.refresh()
+    def refresh(self):
+        for i, b in enumerate(self.btns):
+            rem = self.avail[i] - self.pick[i]; b.setText(str(rem) if rem > 0 else "-"); b.setEnabled(self.avail[i] > 0)
+            b.setStyleSheet(f"background:{gray(i).name()};color:{fg_for(i)};border:{3 if self.pick[i] else 1}px solid {'#e33' if self.pick[i] else '#444'};font-size:18px;padding:0;")
+        n = len(self.stack.order); self.stack.update(); self.cnt.setText(f"{n}/{self.cost}"); self.ok.setEnabled(n == self.cost)
+        self.ok.setStyleSheet("background:#e6e6e6;color:#1E1E1E;border:none;" if n == self.cost else "background:#2a2a2a;color:#666666;border:1px solid #3a3a3a;")
+
 class EditorDialog(QDialog):
     CLIP = None                                           # 전체 복사한 그림 (성형창을 닫았다 열어도 유지)
     def __init__(self, game, parent=None):
         super().__init__(parent); self.game = game; self.sfx = getattr(parent, "sfx", None); self.setWindowTitle("그림몬 성형")
         s = game.s; self.P = game.preset_list(); self.pi = s.get("preset", 0) % 3                              # 프리셋 3칸 (각각 기본/클릭 상태)
-        self.g = self.P[self.pi]; self.tab = "base"; self.grid = self.g["base"]; self.owned = s["owned"]; self.used = [0] * 16; self._recount()
-        self.color, self.erase, self._snap, self.back = 15, False, None, True; self._dt, self._anim = 0.0, {}
-        self._init = [{"base": list(p["base"]), "click": list(p["click"]), "on": bool(p["on"])} for p in self.P]; self._pi0 = self.pi          # 취소 확인용 (처음 상태)
-        self.S = [{"base": ([], []), "click": ([], [])} for _ in range(3)]; self.stacks = self.S[self.pi]; self.undo, self.redo = self.stacks["base"]
+        self.g = self.P[self.pi]; self.tab = "base"; self.grid = self.g["base"]; self.owned = s["owned"]; self.used = [0] * NPIX; self._recount()
+        self.color, self.erase, self._snap, self.back, self.outline = 15, False, None, True, True; self._dt, self._anim = 0.0, {}
+        self._init = [{"base": list(p["base"]), "click": list(p["click"]), "on": bool(p["on"]), "full": list(p["full"]), "fon": bool(p["fon"])} for p in self.P]; self._pi0 = self.pi          # 취소 확인용 (처음 상태)
+        self.S = [{"base": ([], []), "click": ([], []), "full": ([], [])} for _ in range(3)]; self.stacks = self.S[self.pi]; self.undo, self.redo = self.stacks["base"]
         self._nt = QTimer(self); self._nt.setSingleShot(True); self._nt.timeout.connect(lambda: self._set_note(""))
         root = QVBoxLayout(self); root.setSpacing(8)
         body = QHBoxLayout(); body.setSpacing(8); left = QVBoxLayout(); left.setSpacing(8)                  # 왼쪽: 프리셋 / 탭 / 그리드,  오른쪽: 팔레트 (팔레트가 전체를 아우름)
@@ -407,43 +520,74 @@ class EditorDialog(QDialog):
             pb = PresetButton(i); pb.clicked.connect(lambda _=False, i=i: self.switch_preset(i)); pr.addWidget(pb); self.pbtns.append(pb)
         pr.addStretch(); left.addLayout(pr)
         tr = QHBoxLayout(); tr.setSpacing(8); self.tabs = {}                              # 탭: 기본 상태 / 클릭 상태
-        for key, text in (("base", "기본 상태"), ("click", "클릭 상태")):
-            b = TabButton(text, key == "click"); b.setFixedHeight(30); b.clicked.connect(lambda _=False, k=key: self.switch(k)); tr.addWidget(b, 1); self.tabs[key] = b
-        self.sw = self.tabs["click"].sw; self.sw.on = bool(self.g["on"]); self.sw.toggled.connect(lambda v: self.g.__setitem__("on", v)); left.addLayout(tr)
+        for key, text in (("base", "기본 상태"), ("click", "클릭 상태"), ("full", "게이지 상태")):
+            b = TabButton(text, key in ("click", "full")); b.setFixedHeight(30); b.clicked.connect(lambda _=False, k=key: self.switch(k)); tr.addWidget(b, 1); self.tabs[key] = b
+        self.sw = self.tabs["click"].sw; self.sw.on = bool(self.g["on"]); self.sw.toggled.connect(lambda v: self.g.__setitem__("on", v))
+        self.swf = self.tabs["full"].sw; self.swf.on = bool(self.g["fon"]); self.swf.toggled.connect(lambda v: self.g.__setitem__("fon", v)); self._lock_ui(); left.addLayout(tr)
         self.canvas = GridCanvas(self); left.addWidget(self.canvas); body.addLayout(left)
-        pal = QVBoxLayout(); pal.setSpacing(0); self.btns = []                # 오른쪽 세로 팔레트: 네모 17개 (마지막 = 지우개), 전체 높이에 맞춰 늘어남
-        for i in range(17):
-            b = QPushButton("X" if i == 16 else ""); b.setFixedWidth(36); b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
-            b.clicked.connect(self.pick_erase if i == 16 else (lambda _=False, i=i: self.pick(i))); pal.addWidget(b); self.btns.append(b)
-        body.addLayout(pal); root.addLayout(body)
+        pal = QHBoxLayout(); pal.setSpacing(6); gcol = QVBoxLayout(); gcol.setSpacing(0); self.btns = []; self.cmap = {}; PS = 34   # 오른쪽 팔레트: 모든 칸은 같은 크기의 정사각형(1:1)
+        for i in range(17):                                                       # 흑백 16칸 + 지우개 = 17칸 세로 한 줄을 먼저 채움
+            b = QPushButton("X" if i == 16 else ""); b.setFixedSize(PS, PS)
+            b.clicked.connect(self.pick_erase if i == 16 else (lambda _=False, i=i: self.pick(i))); gcol.addWidget(b); self.btns.append(b)
+        pal.addLayout(gcol)
+        have = [16 + k for k in range(20) if self.owned[16 + k] > 0]               # 가진 컬러만 나타남. 17칸을 넘으면(18종류 이상) 세로 줄이 하나 더 생김
+        for j in range(0, len(have), 17):
+            col = QVBoxLayout(); col.setSpacing(0)
+            for i in have[j:j + 17]:
+                b = QPushButton(""); b.setFixedSize(PS, PS); b.clicked.connect(lambda _=False, i=i: self.pick(i)); col.addWidget(b); self.cmap[i] = b
+            col.addStretch(); pal.addLayout(col)
+        body.addLayout(pal); body.setAlignment(pal, Qt.AlignTop); root.addLayout(body)
         bot = QHBoxLayout(); bot.setSpacing(8)                                # [취소][저장] 2분할
         no = QPushButton("취소"); no.setFixedHeight(30); no.clicked.connect(self.reject)
         ok = QPushButton("저장"); ok.setFixedHeight(30); ok.clicked.connect(self.save); ok.setStyleSheet("background:#e6e6e6;color:#1E1E1E;border:none;")
         bot.addWidget(no, 1); bot.addWidget(ok, 1); root.addLayout(bot)
         for keys, fn in (("Ctrl+Z", self.do_undo), ("Ctrl+Y", self.do_redo), ("Ctrl+Backspace", self.clear),
-                         ("Ctrl+L", self.toggle_back), ("Ctrl+C", self.copy), ("Ctrl+V", self.paste)):   # 맥에서는 Cmd 로 동작
+                         ("Ctrl+L", self.toggle_back), ("Ctrl+C", self.copy), ("Ctrl+V", self.paste), ("Tab", self.toggle_outline)):   # 맥에서는 Cmd 로 동작
             QShortcut(QKeySequence(keys), self).activated.connect(fn)
         self.refresh()
+    def cursor_refresh(self, e=None, rel=False):          # Alt(맥 Option) 누르는 동안 십자(스포이드), Shift 누르는 동안 이동 모양(전체 이동)
+        m = QGuiApplication.keyboardModifiers(); alt, sh = bool(m & Qt.AltModifier), bool(m & Qt.ShiftModifier)
+        if e is not None:
+            if e.key() == Qt.Key_Alt: alt = not rel
+            if e.key() == Qt.Key_Shift: sh = not rel
+        if alt: self.canvas.setCursor(Qt.CrossCursor)
+        elif sh: self.canvas.setCursor(Qt.SizeAllCursor)
+        else: self.canvas.unsetCursor()
+    def keyPressEvent(self, e): self.cursor_refresh(e); super().keyPressEvent(e)
+    def keyReleaseEvent(self, e): self.cursor_refresh(e, True); super().keyReleaseEvent(e)
     def _recount(self):                                   # 픽셀 사용량은 기본형 + 클릭형 합계
-        self.used = [0] * 16                              # 픽셀 사용량은 모든 프리셋의 기본/클릭 상태 합계
+        self.used = [0] * NPIX                            # 픽셀 사용량은 모든 프리셋의 기본/클릭 상태 합계
         for P in self.P:
-            for k in ("base", "click"):
+            for k in ("base", "click", "full"):
                 for v in P[k]:
                     if v >= 0: self.used[v] += 1
     def refresh(self):
         for i, pb in enumerate(self.pbtns): pb.sel = (i == self.pi); pb.update()
-        for k, b in self.tabs.items(): b.setStyleSheet("background:#e6e6e6;color:#1E1E1E;border:none;" if k == self.tab else "")
-        for i, b in enumerate(self.btns[:16]):
+        for k, b in self.tabs.items(): b.sel = (k == self.tab); b.setStyleSheet("background:#e6e6e6;color:#1E1E1E;border:none;" if k == self.tab else ""); b.update()
+        for i, b in [(i, self.btns[i]) for i in range(16)] + sorted(self.cmap.items()):
             sel = (i == self.color and not self.erase); left = self.owned[i] - self.used[i]; b.setText(str(left) if left > 0 else "-")      # 0 은 8 과 헷갈려서 - 로 표시
             b.setStyleSheet(f"background:{gray(i).name()};color:{fg_for(i)};border:{3 if sel else 1}px solid {'#e33' if sel else '#444'};font-size:18px;padding:0;")
         self.btns[16].setStyleSheet(f"background:#2a2a2a;color:#ccc;border:{3 if self.erase else 1}px solid {'#e33' if self.erase else '#444'};padding:0;")
+    def _lock_ui(self):                                   # 게이지 상태 탭: 구매 전에는 회색 글씨 + 자물쇠, 스위치 숨김
+        un = bool(self.game.s.get("full_unlocked")); self.swf.setVisible(un); t = self.tabs["full"]; t.locked = not un; t.update()
+    def ask_buy(self):                                    # 게이지 상태 구매 (성형창에서 쓰고 있는 픽셀은 제외)
+        pl = self.game.placed(); avail = [max(0, self.owned[i] - max(self.used[i], pl[i])) for i in range(16)]
+        if sum(avail) < FULL_COST:
+            msgbox(self, QMessageBox.Information, "게이지 상태", f"픽셀이 모자라요.\n필요 {FULL_COST}개 / 쓸 수 있는 픽셀 {sum(avail)}개\n(성형창에서 쓰고 있는 픽셀은 제외돼요)"); return False
+        d = BuyFullDialog(avail, FULL_COST, self)
+        if not d.exec(): return False
+        if not self.game.buy_full(d.pick): msgbox(self, QMessageBox.Warning, "게이지 상태", "구매하지 못했어요."); return False
+        self.game.save(); self._lock_ui(); self.refresh()
+        if self.sfx: self.sfx.play("pop")
+        return True
     def switch(self, tab):
         if tab == self.tab: return
+        if tab == "full" and not self.game.s.get("full_unlocked") and not self.ask_buy(): return
         self.stacks[self.tab] = (self.undo, self.redo); self.g[self.tab] = self.grid
         self.tab = tab; self.grid = self.g[tab]; self.undo, self.redo = self.stacks[tab]; self._snap = None
         self.canvas.update(); self.refresh()
     def reject(self):                                     # 취소 / Esc: 수정한 게 있으면 한 번만 확인
-        self.g[self.tab] = self.grid; self.g["on"] = self.sw.on
+        self.g[self.tab] = self.grid; self.g["on"] = self.sw.on; self.g["fon"] = self.swf.on
         if self.P != self._init or self.pi != self._pi0:
             b = QMessageBox(self); b.setWindowTitle("취소"); b.setText("수정한 내용이 저장되지 않아요.\n닫을까요?")
             yes = b.addButton("닫기", QMessageBox.AcceptRole); b.addButton("계속 편집", QMessageBox.RejectRole); b.exec()
@@ -451,9 +595,10 @@ class EditorDialog(QDialog):
         super().reject()
     def switch_preset(self, i):
         if i == self.pi: return
-        self.stacks[self.tab] = (self.undo, self.redo); self.g[self.tab] = self.grid; self.g["on"] = self.sw.on
+        self.stacks[self.tab] = (self.undo, self.redo); self.g[self.tab] = self.grid; self.g["on"] = self.sw.on; self.g["fon"] = self.swf.on
         self.pi = i; self.g = self.P[i]; self.stacks = self.S[i]; self.tab = "base"; self.grid = self.g["base"]; self.undo, self.redo = self.stacks["base"]; self._snap = None
-        self.sw.on = bool(self.g["on"]); self.sw.update(); self.refresh(); self._set_note(f"프리셋 {i + 1}", True)
+        self.sw.on = bool(self.g["on"]); self.sw.update(); self.swf.on = bool(self.g["fon"]); self.swf.update(); self.refresh(); self._set_note(f"프리셋 {i + 1}", True)
+    def toggle_outline(self): self.outline = not self.outline; self.canvas.update(); self._set_note("아웃라인 " + ("켜짐" if self.outline else "꺼짐"), True)
     def toggle_back(self): self.back = not self.back; self.canvas.update(); self._set_note("백라이팅 " + ("켜짐" if self.back else "꺼짐"), True)
     def _set_note(self, t, timer=False):
         self.canvas.note = t; self.canvas.update()
@@ -464,7 +609,7 @@ class EditorDialog(QDialog):
     def paste(self):                                      # 전체 붙여넣기: 지금 탭의 그림을 대체. 픽셀이 모자라면 모자란 만큼만
         cl = EditorDialog.CLIP
         if cl is None: self._set_note("복사한 그림이 없어요", True); return
-        free = [self.owned[i] - self.used[i] for i in range(16)]
+        free = [self.owned[i] - self.used[i] for i in range(NPIX)]
         for v in self.grid:
             if v >= 0: free[v] += 1
         new, miss = [EMPTY] * (SIZE * SIZE), 0
@@ -481,7 +626,8 @@ class EditorDialog(QDialog):
     def deny(self, i):                                    # 남은 픽셀이 없는 색: 칸이 살짝 흔들리고 낮은 소리
         t = time.monotonic()
         if t - self._dt < 0.3: return
-        self._dt = t; b = self.btns[i]; old = self._anim.get(i)
+        self._dt = t; b = self.btns[i] if i < 16 else self.cmap.get(i); old = self._anim.get(i)
+        if b is None: return
         if old: old.stop()
         home = b.property("home") or b.pos(); b.setProperty("home", home); b.move(home)
         a = QPropertyAnimation(b, b"pos", self); a.setDuration(260)
@@ -517,7 +663,7 @@ class EditorDialog(QDialog):
         if self.redo: self.undo.append(list(self.grid)); self._restore(self.redo.pop())
     def clear(self): self.undo.append(list(self.grid)); self.redo.clear(); self._restore([EMPTY] * (SIZE * SIZE))
     def save(self):
-        self.g[self.tab] = self.grid; self.g["on"] = self.sw.on; self.game.set_presets(self.P, self.pi); self.game.save(); self.accept()      # 선택해 둔 프리셋이 지금 그림몬이 됨
+        self.g[self.tab] = self.grid; self.g["on"] = self.sw.on; self.g["fon"] = self.swf.on; self.game.set_presets(self.P, self.pi); self.game.save(); self.accept()      # 선택해 둔 프리셋이 지금 그림몬이 됨
 
 # ---------------- 페이지들 ----------------
 class HoverCell(QLabel):
@@ -532,8 +678,13 @@ class InventoryPage(QWidget):
         super().__init__(win); page(self); self.win = win; self.t = 0.0
         b = QPushButton("<", self); b.setObjectName("back"); b.setGeometry(6, 6, 32, 32); b.clicked.connect(win.back_inv)
         self.cells = []
-        for i in range(16):
-            l = HoverCell(self, i); l.setGeometry(8 + (i % 4) * 52, 50 + (i // 4) * 52, 46, 46); l.clicked.connect(self.open_color); self.cells.append(l)
+        self.sa0 = QScrollArea(self); self.sa0.setGeometry(0, 44, W, H - 44); self.sa0.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.sa0.setStyleSheet("QScrollArea{border:none;background:#1E1E1E;}"); self.sa0.viewport().setStyleSheet("background:#1E1E1E;")
+        box = QWidget(); box.setFixedSize(W - 16, 8 + 4 * 50 + 5 * 50 + 8)
+        for i in range(36):                                                       # 흑백 16칸 → 컬러 20칸을 죽 이어서 스크롤 (모든 칸은 정사각형)
+            k = i if i < 16 else i - 16; y = 8 + (k // 4) * 50 if i < 16 else 8 + 4 * 50 + (k // 4) * 50
+            l = HoverCell(box, i); l.setGeometry(4 + (k % 4) * 50, y, 44, 44); l.clicked.connect(self.open_color); self.cells.append(l)
+        self.sa0.setWidget(box)
         d = self.det = QWidget(self); page(d); d.setGeometry(0, 0, W, H); d.hide()            # 마왕 상세
         db = QPushButton("<", d); db.setObjectName("back"); db.setGeometry(6, 6, 32, 32); db.clicked.connect(self.back_color)
         self.sw = QLabel(d)
@@ -545,14 +696,16 @@ class InventoryPage(QWidget):
     def refresh(self):
         owned, placed = self.win.game.s["owned"], self.win.game.placed()
         for i, l in enumerate(self.cells):
-            l.a = f"{owned[i] - placed[i]}/{owned[i]}"; l.b = f"{PALETTE[i]:02X}" * 3; l.setText(l.a)   # 남은 / 수집
+            l.a = f"{owned[i] - placed[i]}/{owned[i]}"; l.b = (f"{PALETTE[i]:02X}" * 3) if i < 16 else COLORS[i - 16][1:]; l.setText(l.a)   # 남은 / 수집 (호버: 색 코드)
             l.setStyleSheet(f"background:{gray(i).name()};color:{fg_for(i)};border:1px solid #555;font-size:12px;")
     def open_color(self, i):
-        self.win.sfx.play("tap_up"); n, name, race, text = LORE[i]
-        self.title.setText(f"제{n}대 마왕\n'{name}'"); self.sub.setText(f"#{PALETTE[i]:02X}" + f"{PALETTE[i]:02X}" * 2 + f" · {race}"); self.story.setText(text)
+        self.win.sfx.play("tap_up")
+        if i < 16: n, name, race, text = LORE[i]; head = f"제{n}대 마왕"; hx = f"#{PALETTE[i]:02X}" * 1 + f"{PALETTE[i]:02X}" * 2
+        else: n, name, race, text = LORE_COLOR[i - 16]; head = f"제{n}대 마왕"; hx = COLORS[i - 16]
+        self.title.setText(f"{head}\n'{name}'"); self.sub.setText(f"{hx} · {race}"); self.story.setText(text)
         self.sw.setStyleSheet(f"background:{gray(i).name()};border:1px solid #666;")
         for w in (self.title, self.sub, self.sa): w.hide()
-        self.det.show(); self.det.raise_(); c = self.cells[i].geometry(); self.sw.setGeometry(c); self.sw.show()
+        self.det.show(); self.det.raise_(); l = self.cells[i]; c = QRect(l.mapTo(self, QPoint(0, 0)), l.size()); self.sw.setGeometry(c); self.sw.show()
         a = QPropertyAnimation(self.sw, b"geometry", self); a.setDuration(260); a.setStartValue(c); a.setEndValue(QRect(74, 18, 72, 72))
         a.setEasingCurve(QEasingCurve.OutBack); a.finished.connect(self._shown); self.anim = a; a.start()   # 픽셀이 커지며
     def _shown(self):
@@ -596,15 +749,19 @@ class SettingsPage(QWidget):
         r0 = QHBoxLayout(); t = QPushButton("입력 테스트"); t.clicked.connect(lambda: InputTestDialog(win).exec())
         self.nb = QPushButton("이름 변경"); self.nb.clicked.connect(lambda: win.ask_name(self.g.s["name"])); r0.addWidget(t); r0.addWidget(self.nb); lay.addLayout(r0)
         self.top, self.tray = QCheckBox("항상 위"), QCheckBox("종료하면 트레이로"); self.bob = QCheckBox("캐릭터 둥둥"); lay.addWidget(self.bob); lay.addWidget(self.tray)
+        self.auto = QCheckBox("부팅 시 자동 실행"); lay.addWidget(self.auto); self.auto.setEnabled(autostart.available())      # 켜져 있는지는 OS 등록 여부로 판단(저장 파일 아님)
+        if not autostart.available(): self.auto.setToolTip("설치(빌드)한 앱에서만 쓸 수 있어요")
+        self.auto.toggled.connect(self.set_auto)
         for c in (self.bob, self.tray, self.top): c.toggled.connect(lambda _=False: self.apply())          # 바꾸는 즉시 저장
+        row2 = QHBoxLayout(); ex = QPushButton("내보내기"); ex.clicked.connect(self.export_save); im = QPushButton("가져오기"); im.clicked.connect(self.import_save); row2.addWidget(ex); row2.addWidget(im); lay.addLayout(row2)
         row = QHBoxLayout(); u = QPushButton("업데이트 확인"); u.clicked.connect(win.check_update_manual)
         q = QPushButton("종료"); q.clicked.connect(win.request_quit); row.addWidget(u); row.addWidget(q); lay.addLayout(row)
         if getattr(config, "DEBUG", True):                                   # 배포 전 config.py 에 DEBUG = False
             d = QPushButton("[디버그] 알부터 다시"); d.clicked.connect(self.reset_all); lay.addWidget(d)
-        lay.addStretch()
         v = QLabel(f"그림몬 v{config.VERSION}"); v.setAlignment(Qt.AlignCenter); v.setStyleSheet("color:#777;"); lay.addWidget(v)
         f = QFont(self.font()); f.setPixelSize(18); self.setFont(f)                 # 설정창 글자 키움
         self._lock = False
+    def want_h(self): return max(200, self.layout().sizeHint().height() + 4)       # 내용에 딱 맞는 높이 (아래 빈 공간 없음)
     def fill(self, maker):
         was, self._lock = self._lock, True
         self.model.clear()
@@ -619,8 +776,41 @@ class SettingsPage(QWidget):
         self.fill(self.maker.currentText())
         if d.get("model"): self.model.setCurrentText(d["model"])
         self.nb.setEnabled(self.g.s["hatched"]); self.bob.setChecked(bool(self.g.s.get("bob")))
-        self.top.setChecked(self.g.s["always_on_top"]); self.tray.setChecked(self.g.s["close_to_tray"])
+        self.top.setChecked(self.g.s["always_on_top"]); self.tray.setChecked(self.g.s["close_to_tray"]); self.auto.setChecked(autostart.is_enabled())
         self._lock = False
+    def set_auto(self, on):                                            # 부팅 시 자동 실행: OS 에 등록/해제 (실패하면 체크를 되돌림)
+        if self._lock: return
+        if autostart.set_enabled(on): return
+        msgbox(self.win, QMessageBox.Warning, "자동 실행", "설정하지 못했어요.")
+        self._lock = True; self.auto.setChecked(not on); self._lock = False
+    def export_save(self):                                            # 저장 내용을 파일로 (다른 컴퓨터로 옮기기용)
+        self.g.save()
+        with self.g.lock: out = store.seal(json.loads(json.dumps(self.g.s)))             # 저장 내용 전체에 서명
+        path, _ = QFileDialog.getSaveFileName(self.win, "내보내기", os.path.join(os.path.expanduser("~"), "grimmon-save.json"), "그림몬 저장 파일 (*.json)")
+        if not path: return
+        try:
+            with open(path, "w", encoding="utf-8") as fh: json.dump(out, fh, ensure_ascii=False)
+            msgbox(self.win, QMessageBox.Information, "내보내기", "저장했어요.\n이 파일을 새 컴퓨터로 옮긴 뒤 [가져오기]로 불러오세요.")
+        except Exception as e: msgbox(self.win, QMessageBox.Warning, "내보내기", f"저장하지 못했어요.\n{e}")
+    def import_save(self):                                            # 내보낸 파일 불러오기 (이 컴퓨터의 기기·창 위치·프로그램 설정은 유지)
+        path, _ = QFileDialog.getOpenFileName(self.win, "가져오기", os.path.expanduser("~"), "그림몬 저장 파일 (*.json)")
+        if not path: return
+        d = store._read(path)
+        if not d or "total_cm" not in d or not store.verify2(d):                          # 전체 서명이 맞는 파일만 (고친 파일·옛 형식은 거부)
+            msgbox(self.win, QMessageBox.Warning, "가져오기", "올바른 그림몬 저장 파일이 아니에요."); return
+        if msgbox(self.win, QMessageBox.Question, "가져오기", "이 컴퓨터의 현재 진행 상황이 파일 내용으로 바뀌어요.\n(기기·창 위치·프로그램 설정은 유지)\n\n불러온 뒤 앱이 종료돼요. 다시 켜주세요.\n두 컴퓨터에서 동시에 켜두면 서버 기록이 서로 덮어써져요.\n\n계속할까요?", QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes: return
+        try:
+            from .game import defaults, fix_state
+            d.pop("_sig", None); d.pop("_v", None); old = self.g.s; new = defaults(); new.update(d); fix_state(new)
+            for k in ("device", "always_on_top", "close_to_tray", "tray_hint_shown", "setup_done", "pet_pos", "friend_free"):
+                new.pop(k, None)
+                if k in old: new[k] = old[k]
+            if not (isinstance(new.get("presets"), list) and len(new["presets"]) == 3): new["presets"] = [None, None, None]
+            new["preset"] = int(new.get("preset") or 0) % 3
+            with self.g.lock: self.g.s = new; self.g.dirty = True
+            self.g.save()
+        except Exception as e: msgbox(self.win, QMessageBox.Warning, "가져오기", f"불러오지 못했어요.\n{e}"); return
+        self.win.quit_app()
     def reset_all(self):
         if QMessageBox.question(self, "리셋", "알부터 완전히 다시 시작할까요?\n(기기·프로그램 설정은 유지)") != QMessageBox.Yes: return
         self.g.reset_progress(); self.g.save(); self.win.after_reset()
@@ -642,7 +832,7 @@ class RankDetail(QWidget):                       # 던전 랭크: 선택한 사�
         super().__init__(parent); self.win = parent.win; page(self); self.setGeometry(0, 0, W, H); self.hide(); self.d = None; self.rank = 0; self._img = None
         b = QPushButton("<", self); b.setObjectName("back"); b.setGeometry(6, 6, 32, 32); b.clicked.connect(self._back)
         self.tm = QTimer(self); self.tm.timeout.connect(self.update)
-    def show_row(self, rank, d): self.win.sfx.play("tap_up"); self.setGeometry(0, 0, self.parent().width(), self.parent().height()); self.d, self.rank = d, rank; self._img = grid_image(board.dec(d["grid"])); self.show(); self.raise_(); self.tm.start(50)
+    def show_row(self, rank, d): self.win.sfx.play("tap_up"); self.setGeometry(0, 0, self.parent().width(), self.parent().height()); self.d, self.rank = d, rank; self._img = grid_image(board.grid_of(d)); self.show(); self.raise_(); self.tm.start(50)
     def hideEvent(self, e):
         if hasattr(self, "tm"): self.tm.stop()          # 생성 중 hide() 호출 시 타이머가 아직 없음
     def _back(self): self.win.sfx.play("tap_down"); self.hide()
@@ -692,7 +882,7 @@ class LeaderboardPage(QWidget):
             w = RankRow(); h = QHBoxLayout(w); h.setContentsMargins(2, 2, 2, 2); h.setSpacing(6)
             col = "#ffffff" if d["uid"] == me else "#9a9a9a"
             rk = QLabel(str(i + 1)); rk.setFixedWidth(20); th = QLabel(); th.setFixedSize(32, 32)
-            th.setPixmap(QPixmap.fromImage(grid_image(board.dec(d["grid"]))))
+            th.setPixmap(QPixmap.fromImage(grid_image(board.grid_of(d))))
             val = d.get("today") if self.tab == "today" else d["cm"]
             nm, ds = QLabel(d["name"]), QLabel(f'{(val or 0) / 100:.2f}m')
             for x in (rk, nm, ds): x.setStyleSheet(f"color:{col};")
@@ -733,6 +923,349 @@ class GraphPage(QWidget):                       # 최근 7일 일별 거리 (픽
                 p.drawText(QRectF(x0 - 4, base - n * P - 18, 28, 16), Qt.AlignCenter, f"{v:.1f}m" if v < 10 else f"{v:.0f}m")
             f.setPixelSize(14); p.setFont(f); p.setPen(QColor("#8a8a8a")); p.drawText(QRectF(x0 - 4, base + 6, 28, 18), Qt.AlignCenter, str(d.day))
 
+# ---------------- 마계 제단 ----------------
+# ===== ALTAR-DATA-BEGIN (아래 구간은 altar_design/altar_tool.py 가 자동으로 바꿔 씁니다. 직접 고치려면 altar_design/README.txt 참고) =====
+ALTAR_ROWS = [                                   # 제단 그림: 가로 56칸 고정, 세로는 자유. 1칸 = 화면 4px. . = 비어 있음, 나머지 글자는 ALTAR_PAL 의 색
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    "........................................................",
+    ".............2............................2.............",
+    "............22............................22............",
+    "...........22..............................22...........",
+    "...........22..............................22...........",
+    "...........222............................222...........",
+    "............222..........................222............",
+    "............2222........................2222............",
+    ".............222........................222.............",
+    ".............222....2222222222222222....222.............",
+    ".............222....2222222222222222....222.............",
+    "............11111.....222222222222.....11111............",
+    "............11111.......22222222.......11111............",
+    "........................................................",
+    ".........1111111111.22............22.1111111111.........",
+    ".........1111111111.2222222222222222.1111111111.........",
+    "....................2222222222222222....................",
+    "............11111...2222222222222222...11111............",
+    "............11111...2222222222222222...11111............",
+    "............11111...2222222222222222...11111............",
+    "............11111...2222222222222222...11111............",
+    "............11111...2222222222222222...11111............",
+    "............11111...2222222222222222...11111............",
+    ".....................22..........22.....................",
+    "..........111111111...22........22...111111111..........",
+    "..........111111111....2222222222....111111111..........",
+    ".......11111.......111111111111111111.......11111.......",
+    ".......11111.......111111111111111111.......11111.......",
+    "........................................................",
+    "........................................................",
+]
+ALTAR_PAL = {"1": "#58585a", "2": "#a2a2a4"}
+ALTAR_SLOTS = (20, 0, 35, 26)                    # 제물 칸 영역 (칸 단위, 끝 칸 포함): 왼쪽, 위, 오른쪽, 아래
+ALTAR_BTN = (22, 35, 33, 40)                     # [소환] 버튼 영역 (칸 단위, 끝 칸 포함)
+# ===== ALTAR-DATA-END =====
+
+def altar_slots(n, x0, y0, x1, y1, smax=26, gx=10, gy=5):
+    """제물 칸 n개의 (중심x, 중심y, 한 변) 목록. 영역 안에 들어가는 가장 큰 정사각형으로, 줄마다 가운데 정렬."""
+    if n <= 0: return []
+    for s in range(smax, 2, -1):
+        gx_, gy_ = (gx, gy) if s >= 14 else (3, 2)                  # 아주 많이 바칠 때(칸이 작아질 때)만 간격도 좁힘
+        sx_, sy_ = s + gx_, s + gy_; cmax, rmax = max(1, int((x1 - x0 + gx_) // sx_)), max(1, int((y1 - y0 + gy_) // sy_))
+        if cmax * rmax >= n: break
+    lim = min(cmax, max(1, math.ceil(1.6 * math.sqrt(n)))); lo = math.ceil(math.sqrt(n))
+    cand = [c for c in range(lo, lim + 1) if n % c == 0]; cols = max(cand) if cand else lim
+    if math.ceil(n / cols) > rmax: cols = cmax
+    rows = math.ceil(n / cols); cx, cy = (x0 + x1) / 2, (y0 + y1) / 2; out = []
+    for r in range(rows):
+        cnt = min(cols, n - r * cols)
+        for j in range(cnt): out.append((cx + (j - (cnt - 1) / 2) * sx_, cy + (r - (rows - 1) / 2) * sy_, s))
+    return out
+
+def ease_back(x): c1 = 1.70158; c3 = c1 + 1; return 1 + c3 * (x - 1) ** 3 + c1 * (x - 1) ** 2      # 살짝 튀어나왔다 자리 잡는 곡선
+
+# 컬러 픽셀 20개를 명도순으로 늘어놓은 원형 배열: 어두운 것부터 [0,2,4,...,18,19,17,...,3,1] 번째로 놓아 이웃끼리 항상 비슷한 밝기 (돌리면 서서히 밝아졌다 서서히 어두워짐)
+def _lum(h): return 0.299 * int(h[1:3], 16) + 0.587 * int(h[3:5], 16) + 0.114 * int(h[5:7], 16)
+_BYLUM = sorted(range(20), key=lambda i: _lum(COLORS[i]))
+RING = _BYLUM[0::2] + _BYLUM[1::2][::-1]               # RING[슬롯 번호] = 컬러 번호(0~19)
+_GAL = {}
+def galmuri(px=11):                                              # 마계제단의 한글/#색상번호용 도트 폰트 (assets/Galmuri11.ttf, 없으면 기본 폰트). 글자 크기 기본 11px
+    if "fam" not in _GAL:
+        fam = []
+        try:
+            fid = QFontDatabase.addApplicationFont(asset("Galmuri11.ttf")); fam = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+        except Exception: pass
+        if not fam: print("Galmuri11.ttf 를 찾지 못했어요:", asset("Galmuri11.ttf"))
+        _GAL["fam"] = fam[0] if fam else None
+    f = QFont(_GAL["fam"]) if _GAL["fam"] else QFont(); f.setPixelSize(px); f.setStyleStrategy(QFont.NoAntialias); return f
+def wrap180(a): return (a + 180.0) % 360.0 - 180.0
+
+class AltarPage(QWidget):
+    """흑백 픽셀을 제물로 바쳐 컬러 픽셀을 소환하는 곳. 모든 것을 이 위젯 하나에 직접 그림 (픽셀은 전부 1:1 정사각형).
+    레이아웃(위→아래): 제목 / 컬러 픽셀 호(제단 위, 반지름 RR, 중심 = [소환] 버튼 영역 중심) / 제단 그림 / 안내 글씨 / 흑백 8x2 (가로 224 = 제단 가로)"""
+    NR = len(ALTAR_ROWS)                            # 제단 그림의 세로 칸 수 (그림 속에 제물 칸 영역도 포함)
+    CS, AX, AY = 4, 14, 92                          # 도트 1칸 = 4px (가로 56칸 = 224px), 그림의 왼쪽 위. 위쪽 92px 은 제목 + 컬러 호 자리
+    WA = 252                                        # 가로 = 224 + 좌우 여백 14
+    GS, GY, KX = 26, 2, 14                          # 아래쪽 흑백 목록: 8칸 x 2줄, 한 변 26px, 왼쪽 14 (8칸의 가로 폭 = 224 = 제단 폭)
+    HINT_Y = AY + NR * CS + 4                       # 안내 글씨 (제단 그림 바로 아래)
+    SY = HINT_Y + 14 + 10                           # 흑백 목록 맨 위
+    HA = SY + 2 * GS + GY + 22                      # 페이지 세로
+    SL = (AX + ALTAR_SLOTS[0] * CS, AY + ALTAR_SLOTS[1] * CS, AX + (ALTAR_SLOTS[2] + 1) * CS, AY + (ALTAR_SLOTS[3] + 1) * CS)      # 제물 칸 영역 (x0, y0, x1, y1)
+    BTN = (AX + ALTAR_BTN[0] * CS, AY + ALTAR_BTN[1] * CS, (ALTAR_BTN[2] - ALTAR_BTN[0] + 1) * CS, (ALTAR_BTN[3] - ALTAR_BTN[1] + 1) * CS)   # [소환] 버튼 (x, y, 폭, 높이)
+    C = ((SL[0] + SL[2]) / 2, (SL[1] + SL[3]) / 2)  # 소환할 때 제물이 모이는 곳 = 태어난 픽셀이 떠 있는 곳
+    RC = (BTN[0] + BTN[2] / 2, BTN[1] + BTN[3] / 2) # 컬러 호의 중심 = [소환] 버튼 영역(자홍색) 중심
+    RS, RR, RSEL, RSTEP, AUTO_DPS = 30, 172, 1.5, 18.0, 4.0   # 컬러 한 변 30px / 호 반지름 172px / 12시 픽셀 확대 1.4배 / 이웃 간 각도 18도(=360/20) / 처음에 도는 속도(초당 4도)
+    ARC = 100.0                                     # 12시 기준 좌우 이 각도(도)까지의 위쪽 호만 보임 (아래쪽 호는 그리지도 누르지도 않음)
+    HEX_PX = 9                                      # ★ 컬러 픽셀 아래 #색상코드 글자 크기(px). 여기만 고치면 됨 (이전 11 → 거의 절반)
+    SLOT_S = 22                                     # ★ 제물 빈 네모 한 변(px). 이전 26 → 약 1/6 줄임
+    ANIM = 1.75                                     # 소환 연출 길이(초)
+    SHAKE = ((0, 0), (0.15, -5), (0.3, 5), (0.45, -4), (0.6, 4), (0.8, -2), (1, 0))      # 성형창 deny 와 같은 흔들림
+    def __init__(self, win):
+        super().__init__(win); page(self); self.win = win; self.setGeometry(W, 0, self.WA, self.HA); self.setMouseTracking(True)
+        self.tm = QTimer(self); self.tm.timeout.connect(self._tick); self.st = "idle"      # hide() 가 hideEvent 를 먼저 부르므로 이 둘은 hide() 보다 먼저 만들어야 함
+        b = QPushButton("<", self); b.setObjectName("back"); b.setGeometry(6, 6, 32, 32); b.clicked.connect(win.back_altar)
+        self.px = None; self.sel = None; self.offer = []; self.st = "idle"; self.t0 = 0.0; self.shake = {}; self.hov = None
+        self.note = ("", 0.0); self.pl = [0] * NPIX; self._born = False; self.anim_offer = []; self.anim_ci = 0; self.fly_from = self.C; self.fly_t = 0.3
+        self.off = 0.0; self.auto = True; self.tgt = None; self.drag = None; self.dim = 0.0; self.hs = {}; self.focus = None; self.lt = time.monotonic()      # 컬러 호: 회전각(도) / 처음 자동 회전 / 목표각 / 드래그 상태 / 소환 연출 때 어둡게(0~1)
+        self.hide()
+    # --- 열기/닫기 ---
+    def open(self):
+        self.sel = None; self.offer = []; self.st = "idle"; self.hov = None; self.note = ("", 0.0); self.pl = self.win.game.placed()
+        self.off = random.uniform(0, 360); self.auto = True; self.tgt = None; self.drag = None; self.dim = 0.0; self.hs = {}; self.focus = None; self.lt = time.monotonic()      # 처음엔 아무것도 고르지 않고 랜덤 위치에서 천천히 돎
+    def showEvent(self, e): self.lt = time.monotonic(); self.tm.start(16)
+    def hideEvent(self, e):
+        if not hasattr(self, "tm"): return
+        self.tm.stop()
+        if self.st != "idle": self._land()                    # 소환한 픽셀이 아직 떠 있으면(이미 지급됨) 바로 캐릭터에게 보냄
+    # --- 계산 ---
+    def need(self): return self.win.game.summon_cost(self.sel) if self.sel is not None else 0
+    def avail(self, i): return self.win.game.s["owned"][i] - self.pl[i] - self.offer.count(i)      # 남은 흑백 픽셀 = 가진 것 - 그림에 쓰는 것 - 이미 제단에 올린 것
+    def rest(self): return not self.auto and self.tgt is None and not (self.drag and self.drag["moved"])      # 컬러 호가 멈춰 있는가
+    def slots(self): return altar_slots(self.need(), *self.SL, smax=self.SLOT_S)
+    def tip_x(self): return int(self.WA * 0.66) - 4                # 말풍선 꼬리 끝 (캐릭터 쪽)
+    def grect(self, i):                                         # 흑백 i번 칸의 왼쪽 위 (8칸 x 2줄)
+        return (self.KX + round((i % 8) * (224 - self.GS) / 7), self.SY + (i // 8) * (self.GS + self.GY))
+    def gray_at(self, x, y):
+        for i in range(16):
+            gx, gy = self.grect(i)
+            if gx <= x < gx + self.GS and gy <= y < gy + self.GS: return i
+        return None
+    def ring_pos(self, i):                                      # 호의 i번째 슬롯: (x, y, 각도 -180~180, 시계방향, 12시=0)
+        th = wrap180(self.off + i * self.RSTEP); r = math.radians(th)
+        return self.RC[0] + self.RR * math.sin(r), self.RC[1] - self.RR * math.cos(r), th
+    def top_item(self): return min(range(20), key=lambda i: abs(wrap180(self.off + i * self.RSTEP)))
+    def ring_at(self, x, y):                                    # 누른 자리의 호 슬롯 번호 (없으면 None). 여러 개면 가까운 것
+        best = None
+        for i in range(20):
+            px, py, th = self.ring_pos(i); d = max(abs(x - px), abs(y - py))
+            if abs(th) <= self.ARC and d <= self.RS / 2 + 3 and (best is None or d < best[0]): best = (d, i)
+        return best[1] if best else None
+    def slot_at(self, x, y):
+        for k, (sx, sy, s) in enumerate(self.slots()):
+            if k < len(self.offer) and abs(x - sx) <= s / 2 + 2 and abs(y - sy) <= s / 2 + 2: return k
+        return None
+    def on_btn(self, x, y):
+        bx, by, bw, bh = self.BTN; n = self.need()
+        return bool(n) and len(self.offer) == n and self.st == "idle" and bx <= x < bx + bw and by <= y < by + bh
+    def say(self, text): self.note = (text, time.monotonic() + 2.2)
+    def deny(self, i):
+        self.shake[i] = time.monotonic()
+        try: self.win.sfx.play("deny")
+        except Exception: pass
+    # --- 동작 ---
+    def select(self, i):                                        # i번 슬롯을 바로 선택 (효과·제물 칸이 지연 없이 뜸). 다른 색이면 올려 둔 제물은 초기화. 소리 없음
+        self.focus = i; ci = RING[i]
+        if self.sel != ci: self.sel = ci; self.offer = []
+    def _settled(self): self.off %= 360.0; self.select(self.top_item())
+    def turn_to(self, i): self.auto = False; self.tgt = self.off - wrap180(self.off + i * self.RSTEP)      # i번 슬롯이 12시에 오도록 가장 가까운 쪽으로 회전
+    def add_offer(self, i):
+        if self.sel is None: self.say("위쪽 컬러 픽셀 원을 돌려 골라 주세요"); return
+        if self.avail(i) <= 0: self.deny(i); return
+        n = self.need()
+        if len(self.offer) >= n: return
+        self.offer.append(i); self.win.sfx.play("beep")
+        if len(self.offer) == n: self.win.sfx.play("ready")
+    def summon(self):
+        w = self.win; ci, offer = self.sel, list(self.offer)
+        if self.st != "idle" or ci is None or len(offer) != self.need(): return
+        if not w.game.summon(ci, offer):                        # 가진 픽셀이 달라졌을 때(드물게)
+            self.offer = []; self.pl = w.game.placed(); self.say("흑백 픽셀이 모자라요"); return
+        w.game.save(); w.busy = True; w.sfx.play("tap_up")        # 지급·저장은 연출과 무관하게 먼저 끝냄
+        self.anim_offer, self.anim_ci = offer, ci; self.offer = []; self.st = "anim"; self.t0 = time.monotonic(); self._born = False
+    def collect(self):                                          # 태어난 픽셀을 누름 → 멈추지 않고 일정한 속도로 캐릭터를 향해 감
+        if self.st == "result":
+            by = math.sin(time.monotonic() * 2.2) * 3; self.fly_from = (self.C[0], self.C[1] + by); tx, ty = self.tip_x(), self.HA + 6
+            self.fly_t = max(0.18, math.hypot(tx - self.fly_from[0], ty - self.fly_from[1]) / 1000.0); self.st = "fly"; self.t0 = time.monotonic()
+    def _land(self):                                            # 말풍선 꼬리 끝에서 캐릭터로 좌르륵 (게이지 보상 픽셀과 같은 연출)
+        ci = self.anim_ci; self.st = "idle"; w = self.win; pet = w.pet
+        try:
+            src = pet.mapFromGlobal(w.mapToGlobal(QPoint(self.tip_x(), self.HA + TAIL)))
+            dst = pet.view.mapTo(pet, pet.view.rect().center())
+            pet.overlay.absorb_from([16 + ci], QPointF(max(10, min(pet.width() - 10, src.x())), max(4, src.y())), QPointF(dst)); pet.fit_mask()
+        except Exception as ex: print("altar absorb:", ex); w.busy = False
+    def _tick(self):
+        now = time.monotonic(); e = now - self.t0; dt = min(0.05, max(0.0, now - self.lt)); self.lt = now
+        if self.st == "anim":
+            if not self._born and e >= 1.1: self._born = True; self.win.sfx.play("pop")
+            if e >= self.ANIM: self.st = "result"; self.t0 = now
+        elif self.st == "result" and e >= 8.0: self.collect()       # 안 눌러도 8초 뒤 자동으로 흘러감
+        elif self.st == "fly" and e >= self.fly_t: self._land()
+        if self.auto: self.off += self.AUTO_DPS * dt                 # 처음: 행성처럼 천천히 돎
+        elif self.drag is None and self.tgt is not None:             # 클릭/놓은 뒤: 목표각으로 부드럽게 (놓은 직후 느려지며 멈춤)
+            d = self.tgt - self.off
+            if abs(d) < 0.08: self.off = self.tgt; self.tgt = None; self._settled()
+            else: self.off += d * (1 - math.exp(-dt * 9))
+        tgt = 1.0 if self.st in ("anim", "result") else 0.0           # 제물 바치는 연출 동안 뒤의 컬러 원을 어둡게, 캐릭터에게 갈 때 원상복구
+        for i in range(20):                                          # 12시(선택) 픽셀은 바로 커지고, 아닌 것은 바로 작아짐
+            h = self.hs.get(i, 1.0); w = self.RSEL if i == self.focus else 1.0
+            if abs(h - w) < 0.01: h = w
+            else: h += (w - h) * 0.4
+            if h == 1.0: self.hs.pop(i, None)
+            else: self.hs[i] = h
+        self.dim += (tgt - self.dim) * 0.12
+        if abs(self.dim - tgt) < 0.01: self.dim = tgt
+        self.update()
+    # --- 마우스 ---
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton: return
+        x, y = e.position().x(), e.position().y()
+        if self.st == "result":
+            if (x - self.C[0]) ** 2 + (y - self.C[1]) ** 2 <= 26 ** 2: self.collect()
+            return
+        if self.st != "idle": return
+        if self.on_btn(x, y): self.summon(); return
+        i = self.gray_at(x, y)
+        if i is not None: self.add_offer(i); return
+        k = self.slot_at(x, y)
+        if k is not None: self.offer.pop(k); self.win.sfx.play("beep"); return
+        if y < self.AY + 70 or self.ring_at(x, y) is not None:       # 호 영역: 클릭(그 픽셀을 12시로) 또는 좌우 드래그
+            self.drag = {"x0": x, "last": x, "moved": False, "i": self.ring_at(x, y)}
+    def mouseMoveEvent(self, e):
+        x, y = e.position().x(), e.position().y(); hov = None; hand = False
+        if self.drag is not None:
+            d = self.drag
+            if not d["moved"] and abs(x - d["x0"]) >= 4: d["moved"] = True; self.auto = False; self.tgt = None
+            if d["moved"]: self.off += math.degrees((x - d["last"]) / self.RR); d["last"] = x; self.select(self.top_item())      # 돌리는 동안 12시에 온 픽셀이 바로 선택됨
+            self.setCursor(Qt.ClosedHandCursor); return
+        if self.st == "idle":
+            if self.on_btn(x, y): hov = "btn"; hand = True
+            else: hand = self.ring_at(x, y) is not None or self.gray_at(x, y) is not None or self.slot_at(x, y) is not None
+        elif self.st == "result": hand = (x - self.C[0]) ** 2 + (y - self.C[1]) ** 2 <= 26 ** 2
+        self.hov = hov; self.setCursor(Qt.PointingHandCursor if hand else Qt.ArrowCursor)
+    def mouseReleaseEvent(self, e):
+        d, self.drag = self.drag, None
+        if d is None: return
+        if d["moved"]: self.turn_to(self.top_item())                 # 놓으면 가장 가까운 픽셀이 12시로 자리 잡음
+        elif d["i"] is not None: self.select(d["i"]); self.turn_to(d["i"])                # 클릭: 그 픽셀이 12시로 돌아옴
+    def leaveEvent(self, e): self.hov = None
+    # --- 그리기 ---
+    def _altar_pix(self):
+        if self.px is None:
+            cs = self.CS; pm = QPixmap(56 * cs, self.NR * cs); pm.fill(Qt.transparent); q = QPainter(pm); bt, sl = ALTAR_BTN, ALTAR_SLOTS
+            inside = lambda c, r, z: z[0] <= c <= z[2] and z[1] <= r <= z[3]
+            for r, row in enumerate(ALTAR_ROWS):
+                for c, ch in enumerate(row):
+                    if ch != "." and not inside(c, r, bt) and not inside(c, r, sl): q.fillRect(c * cs, r * cs, cs, cs, QColor(ALTAR_PAL[ch]))      # [소환] 버튼 자리(자홍색)와 제물 칸 자리(하늘색)는 배경색 그대로
+            q.end(); self.px = pm
+        return self.px
+    def _sq(self, p, cx, cy, s, idx, border="#999"):            # 가운데 좌표 기준 정사각형 픽셀
+        p.setPen(QPen(QColor(border), 1)); p.setBrush(gray(idx)); p.drawRect(QRectF(cx - s / 2, cy - s / 2, s, s))
+    def _glow(self, p, cx, cy, s, idx, now):                   # 윤곽선을 빛나게 하는 게 아니라, 그 픽셀 때문에 주변 넓은 범위가 살짝 밝아지는 느낌 (가운데가 가장 밝고 멀수록 부드럽게 사라짐)
+        c = gray(idx); lum = (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255
+        R = s * 2.4; a = (62 + 48 * lum) * (0.93 + 0.07 * math.sin(now * 1.6 + cx * 0.05))
+        base = QColor(int(c.red() + (255 - c.red()) * 0.55), int(c.green() + (255 - c.green()) * 0.55), int(c.blue() + (255 - c.blue()) * 0.55))
+        g = QRadialGradient(QPointF(cx, cy), R)
+        for pos, k in ((0.0, 1.0), (0.25, 0.62), (0.55, 0.22), (0.8, 0.06), (1.0, 0.0)):
+            col = QColor(base); col.setAlpha(int(a * k)); g.setColorAt(pos, col)
+        p.setPen(Qt.NoPen); p.setBrush(QBrush(g)); p.drawEllipse(QPointF(cx, cy), R, R)
+    def _shake_dx(self, i, now):
+        t0 = self.shake.get(i)
+        if t0 is None: return 0
+        k = (now - t0) / 0.26
+        if k >= 1: del self.shake[i]; return 0
+        for (a, da), (b, db) in zip(self.SHAKE, self.SHAKE[1:]):
+            if a <= k <= b: return da + (db - da) * (k - a) / (b - a)
+        return 0
+    def paintEvent(self, _):
+        p = QPainter(self); now = time.monotonic(); g = self.win.game; cx0, cy0 = self.C
+        p.fillRect(self.rect(), QColor("#1E1E1E")); f11 = QFont(self.font()); f11.setPixelSize(11); f12 = QFont(self.font()); f12.setPixelSize(12)
+        p.setPen(QColor("#cfcfcf")); p.drawText(QRectF(0, 8, self.WA, 28), Qt.AlignCenter, "마계 제단")
+        f13 = QFont(self.font()); f13.setPixelSize(13)
+        for i in range(16):                                      # 아래: 내가 가진 흑백 픽셀 8칸 x 2줄 (남은 개수, 없으면 -)
+            gx, gy = self.grect(i); r = QRectF(gx + self._shake_dx(i, now), gy, self.GS, self.GS)
+            p.setPen(QPen(QColor("#555"), 1)); p.setBrush(gray(i)); p.drawRect(r)
+            n = self.avail(i); p.setFont(f13); p.setPen(QColor(fg_for(i))); p.drawText(r, Qt.AlignCenter, str(min(n, 99)) if n > 0 else "-")
+        p.drawPixmap(self.AX, self.AY, self._altar_pix())
+        self._ring(p, now, f11, f12, g)
+        n = self.need(); idle = self.st == "idle"
+        if self.sel is not None and idle:              # 제물 칸: 빈칸은 회색 테두리, 채워진 칸은 두둥실 떠다님
+            sl = self.slots(); bob = [(math.sin(now * 1.3 + k * 1.7) * 1.6, math.sin(now * 2.0 + k * 0.9) * 2.6) for k in range(len(sl))]      # 채워진 칸도 빈 칸도 두둥실
+            for k, (sx, sy, s) in enumerate(sl):                  # 1) 빛: 채워진 제물 주변을 넓게 은은히 밝힘 (사각형보다 아래에 그려서 번짐만 보이게)
+                if k < len(self.offer): self._glow(p, sx + bob[k][0], sy + bob[k][1], s, self.offer[k], now)
+            for k, (sx, sy, s) in enumerate(sl):                  # 2) 사각형
+                bx, by = bob[k]
+                if k < len(self.offer): self._sq(p, sx + bx, sy + by, s, self.offer[k])
+                else: p.setPen(QPen(QColor("#9a9a9a"), 1)); p.setBrush(Qt.NoBrush); p.drawRect(QRectF(sx + bx - s / 2, sy + by - s / 2, s, s))
+        if idle and n and len(self.offer) == n:         # [소환] 도트 버튼 (제단 도트 1칸씩 모서리를 깎음)
+            bx, by, bw, bh = self.BTN; p.setPen(QPen(QColor("#e6e6e6"), 2)); p.setBrush(QColor("#7a7a7c" if self.hov == "btn" else "#58585a")); p.drawRect(QRectF(bx + 1, by + 1, bw - 2, bh - 2))
+            p.setFont(galmuri()); p.setPen(QColor("#ffffff")); p.drawText(QRectF(bx, by, bw, bh), Qt.AlignCenter, "소환")
+        if self.st in ("anim", "result", "fly"): self._draw_summon(p, now)
+        p.setFont(galmuri()); p.setPen(QColor("#8a8a8a"))          # 안내 글씨
+        if self.note[1] > now: p.setPen(QColor("#e6e6e6")); msg = self.note[0]
+        elif idle and self.sel is not None and len(self.offer) < n: msg = f"흑백 픽셀을 바치시오. ({len(self.offer)}/{n})"
+        else: msg = ""
+        p.drawText(QRectF(0, self.HINT_Y - 2, self.WA, 18), Qt.AlignCenter, msg)
+    def _ring(self, p, now, f11, f12, g):                       # 컬러 픽셀 20개: 중심(RC) 둘레의 큰 원 위, 호를 따라 기울어짐. 12시 쪽 픽셀은 호버처럼 커지고 이름/#hex 표시 (페이지 밖은 잘림)
+        p.setOpacity(1.0 - 0.72 * self.dim); items = []
+        for i in range(20):
+            x, y, th = self.ring_pos(i)
+            if abs(th) <= self.ARC and -self.RS < x < self.WA + self.RS: items.append((abs(th), i, x, y, th))
+        items.sort(reverse=True)                                 # 12시에 가까운 것이 맨 위에 그려짐
+        for ad, i, x, y, th in items:
+            ci = 16 + RING[i]; hs = self.hs.get(i, 1.0); k = (hs - 1.0) / (self.RSEL - 1.0); s = self.RS * hs      # k: 0(보통)~1(12시 선택). 커지는 만큼 기울기가 펴짐
+            at12 = i == self.focus                               # 선택(호버) 상태: 확대 + 두둥실 + 이름 + #hex + 하얀 외곽선
+            if at12: x += math.sin(now * 7 / 6) * 1.4 * k; y += math.cos(now * 6.3 / 6) * 1.4 * k
+            p.save(); p.translate(x, y); p.rotate(th * (1 - k))
+            p.setPen(QPen(QColor("#ffffff" if at12 else "#555"), 2 if at12 else 1)); p.setBrush(gray(ci)); p.drawRect(QRectF(-s / 2, -s / 2, s, s)); p.restore()
+            if at12:
+                made = g.s["color_made"][RING[i]] > 0; nm = LORE_COLOR[RING[i]][1] if made else "???"       # 아직 소환한 적 없는 색은 이름을 숨김
+                p.setFont(galmuri()); p.setPen(QColor(fg_for(ci))); p.drawText(QRectF(x - s / 2 - 8, y - s / 2, s + 16, s), Qt.AlignCenter, "\n".join(nm.split(" ")))
+                lh = self.HEX_PX + 5; p.fillRect(QRectF(x - 30, y + s / 2 + 1, 60, lh), QColor(30, 30, 30, 235)); p.setFont(galmuri(self.HEX_PX)); p.setPen(QColor("#e6e6e6")); p.drawText(QRectF(x - 40, y + s / 2 + 1, 80, lh), Qt.AlignCenter, COLORS[RING[i]])      # 픽셀 아래에 #hex
+        p.setOpacity(1.0)
+    def _draw_summon(self, p, now):
+        e = now - self.t0; cx0, cy0 = self.C; ci = 16 + self.anim_ci
+        if self.st == "anim":
+            n = len(self.anim_offer); sl = altar_slots(n, *self.SL)
+            if e < 0.9:                                          # 제물이 가운데로 소용돌이치며 모임
+                q = ease_in(clamp(e / 0.9)); a = q * math.pi * 1.5; ca, sa = math.cos(a), math.sin(a)
+                for k, (sx, sy, s) in enumerate(sl):
+                    vx, vy = (sx - cx0) * (1 - q), (sy - cy0) * (1 - q); self._sq(p, cx0 + vx * ca - vy * sa, cy0 + vx * sa + vy * ca, s * (1 - 0.45 * q), self.anim_offer[k])
+            if 0.9 <= e < 1.3:                                   # 번쩍 + 사방으로 튀는 작은 픽셀
+                q = (e - 0.9) / 0.4; S = 8 + 64 * q; p.fillRect(QRectF(cx0 - S / 2, cy0 - S / 2, S, S), QColor(255, 255, 255, int(255 * (1 - q))))
+                for j in range(10):
+                    a = j * math.pi / 5; d = 8 + 46 * q; p.fillRect(QRectF(cx0 + math.cos(a) * d - 2, cy0 + math.sin(a) * d - 2, 4, 4), gray(ci))
+            if e >= 1.1: self._sq(p, cx0, cy0, 36 * max(0.0, ease_back(clamp((e - 1.1) / 0.5))), ci)           # 컬러 픽셀 탄생
+        elif self.st == "result":                                # 태어난 픽셀이 둥실 떠서 눌러주길 기다림
+            by = math.sin(now * 2.2) * 3; self._sq(p, cx0, cy0 + by, 36, ci)
+            p.setFont(QFont(self.font())); f = QFont(self.font()); f.setPixelSize(11); p.setFont(f); p.setPen(QColor("#8a8a8a")); p.drawText(QRectF(cx0 - 50, cy0 + 24, 100, 14), Qt.AlignCenter, "눌러서 받기")
+        else:                                                    # 아래(말풍선 꼬리 쪽)로 떨어짐
+            q = clamp(e / self.fly_t); tx, ty = self.tip_x(), self.HA + 6; fx, fy = self.fly_from
+            self._sq(p, fx + (tx - fx) * q, fy + (ty - fy) * q, 36 - 10 * q, ci)
+
 # ---------------- 메인 창 ----------------
 class MainWindow(QWidget):
     def __init__(self, game, tracker, bus, updater, app):
@@ -746,7 +1279,7 @@ class MainWindow(QWidget):
         self.name = QLabel(h); self.name.setAlignment(Qt.AlignCenter); self.name.setStyleSheet("font-size:19px;")
         self.gauge = PixelGauge(game, h)
         self.mbox = QWidget(h); self.mbtn = {}
-        for key, text, fn in (("edit", "그림몬 성형", self.edit), ("inv", "수집 픽셀", self.open_inv),
+        for key, text, fn in (("edit", "그림몬 성형", self.edit), ("altar", "마계 제단", self.open_altar), ("inv", "수집 픽셀", self.open_inv),
                               ("lb", "던전 랭크", self.open_lb), ("set", "설정", self.open_settings)):
             b = QPushButton(text, self.mbox); b.setObjectName("mi"); b.clicked.connect(fn); self.mbtn[key] = b
         self.badge = QLabel(self.mbox); self.badge.setAlignment(Qt.AlignCenter); self.badge.setFixedSize(22, 18)
@@ -757,7 +1290,7 @@ class MainWindow(QWidget):
         self.mt_anim = QVariantAnimation(self); self.mt_anim.setDuration(240); self.mt_anim.setEasingCurve(QEasingCurve.OutCubic)
         self.mt_anim.valueChanged.connect(self.layout_home); self.layout_home(0.0)
         self.inv, self.setp, self.lb = InventoryPage(self), SettingsPage(self), LeaderboardPage(self)
-        self.graph = GraphPage(self)
+        self.graph = GraphPage(self); self.altar = AltarPage(self)
         for p in (self.inv, self.setp, self.lb): p.setGeometry(W, 0, W, H); p.hide()
         app.applicationStateChanged.connect(self._app_state)
         self.picker = ShapePicker(self); self.picker.picked.connect(self.on_shape); self.hatch_anim = HatchAnim(self); self.hatch_anim.done.connect(self.after_hatch)
@@ -788,7 +1321,7 @@ class MainWindow(QWidget):
         self.setFixedSize(w, h + TAIL); self.place(); self.show(); self.raise_(); self.update()
     def open_page(self, pg, h=H, snd=True, w=W):
         if self.pet: self.pet.close_popups()
-        for q in (self.inv, self.setp, self.lb, self.graph): q.hide()
+        for q in (self.inv, self.setp, self.lb, self.graph, self.altar): q.hide()
         pg.setGeometry(0, 0, w, h); pg.show(); pg.raise_(); self.cur = pg
         if snd: self.sfx.play("tap_up")
         self.pop(h, w)
@@ -821,10 +1354,10 @@ class MainWindow(QWidget):
         self.today.setText(f"오늘 {self.game.today_cm() / 100:.2f}m" if hat else "")
         self.gauge.setVisible(hat); self.gauge.setCursor(Qt.PointingHandCursor if s["gift_ready"] else Qt.ArrowCursor)
         y = 0
-        for k in ("edit", "inv", "lb", "set"):
+        for k in ("edit", "inv", "altar", "lb", "set"):
             b = self.mbtn[k]; show = hat or k == "set"; b.setVisible(show)
-            if show: b.setGeometry(0, y, W, 34); y += 36
-        n = s["unseen"]; self.badge.setVisible(hat and n > 0); self.badge.setText("9+" if n > 9 else str(n)); self.badge.move((W + self.mbtn["edit"].fontMetrics().horizontalAdvance("그림몬 성형")) // 2 + 8, 8)
+            if show: b.setGeometry(0, y, W, 28); y += 30
+        n = s["unseen"]; self.badge.setVisible(hat and n > 0); self.badge.setText("9+" if n > 9 else str(n)); self.badge.move((W + self.mbtn["edit"].fontMetrics().horizontalAdvance("그림몬 성형")) // 2 + 8, 5)
         if s["gift_ready"] and not self._was_ready: self.sfx.play("ready")
         self._was_ready = s["gift_ready"]
         if s["gift_ready"] and not (self.pet and self.pet.isVisible()) and not self._gift_note: self._gift_note = True; self.tray.showMessage("그림몬", "선물이 도착했어요!")
@@ -840,14 +1373,19 @@ class MainWindow(QWidget):
         self.from_menu = False
     def open_inv(self): self.from_menu = True; self.inv.refresh(); self.inv.close_color(); self.open_page(self.inv)
     def back_inv(self): self._back()
+    def open_altar(self): self.from_menu = True; self.altar.open(); self.open_page(self.altar, self.altar.HA, True, self.altar.WA)
+    def back_altar(self): self._back()                    # 소환한 픽셀이 떠 있으면 창이 닫힐 때 자동으로 캐릭터에게 흘러감 (AltarPage.hideEvent)
     def open_lb(self): self.from_menu = True; self.lb.open(); self.open_page(self.lb, H, True, LW)
     def back_lb(self): self._back()
-    def open_settings(self): self.from_menu = True; self.setp.load(); self.open_page(self.setp)
+    def open_settings(self): self.from_menu = True; self.setp.load(); self.open_page(self.setp, self.setp.want_h())
     def back_settings(self): self._back()
     def open_graph(self): self.from_menu = False; self.open_page(self.graph, GH)
     def toggle_graph(self): self.open_graph()
     def close_graph(self): self.close_panel()
-    def start_setup(self): self.from_menu = False; self.setp.load(); self.open_page(self.setp, H, False)      # 최초 실행: 설정 화면부터
+    def start_setup(self):                               # 최초 실행: 기기 선택(설정 화면)부터. 알 창이 다 뜬 뒤에 맨 앞으로
+        self.from_menu = False; self.setp.load()
+        def go(): self.open_page(self.setp, self.setp.want_h(), False); self.raise_(); self.activateWindow()
+        QTimer.singleShot(400, go)
     # --- 동작 ---
     def hatch(self):
         self.busy = True; self.show_main(); self.pop(H); colors = self.game.hatch(); self.game.save()
@@ -856,7 +1394,7 @@ class MainWindow(QWidget):
     def after_hatch(self):                                    # 연출 끝 → 이름 짓기 → 모양 고르기 → 성형
         self.ask_name(""); self.picker.start()
     def ask_name(self, initial=""):
-        d = QInputDialog(self); d.setWindowTitle("그림몬"); d.setLabelText("이름을 입력해주세요"); d.setTextValue(initial)
+        d = QInputDialog(self); d.setWindowFlag(Qt.WindowStaysOnTopHint, True); d.setWindowTitle("그림몬"); d.setLabelText("이름을 입력해주세요"); d.setTextValue(initial)
         d.setOkButtonText("확인"); d.setCancelButtonText("취소")
         if d.exec():
             n = d.textValue().strip()[:12]
@@ -885,28 +1423,28 @@ class MainWindow(QWidget):
     def check_update_manual(self): self._manual = True; self.updater.check()
     def start_install(self, r):                          # 자동 업데이트: 내려받기 → 검증 → 종료 후 교체 → 자동 재실행
         self._rel = r
-        pd = self._pd = QProgressDialog("새 버전을 받는 중이에요...", None, 0, 100, self); pd.setWindowTitle("업데이트"); pd.setCancelButton(None)
+        pd = self._pd = QProgressDialog("새 버전을 받는 중이에요...", None, 0, 100, self); pd.setWindowTitle("업데이트"); pd.setCancelButton(None); pd.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         pd.setMinimumDuration(0); pd.setAutoClose(False); pd.setAutoReset(False); pd.setValue(0); pd.show(); self.updater.install(r)
     def _upd_prog(self, v):
         if self._pd: self._pd.setValue(v)
     def _upd_applied(self, res):
         if self._pd: self._pd.close(); self._pd = None
         if res["ok"]: self.quit_app()                    # 종료되면 도우미가 새 버전으로 교체하고 다시 켬
-        elif QMessageBox.question(self, "업데이트 실패", f"{res['err']}\n\n릴리즈 페이지를 열까요?") == QMessageBox.Yes: webbrowser.open(self._rel["url"])
+        elif msgbox(self, QMessageBox.Question, "업데이트 실패", f"{res['err']}\n\n릴리즈 페이지를 열까요?", QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes: webbrowser.open(self._rel["url"])
     def on_update(self, r):
         manual, self._manual = self._manual, False
         if not r["ok"]:
-            if manual: QMessageBox.warning(self, "업데이트 확인", f"확인하지 못했어요.\n{r['err']}")
+            if manual: msgbox(self, QMessageBox.Warning, "업데이트 확인", f"확인하지 못했어요.\n{r['err']}")
             return
         if r["newer"]:
             if r["tag"] in self._notified and not manual: return
             self._notified.add(r["tag"]); self.show_main()
-            b = QMessageBox(self); b.setWindowTitle("새 버전이 나왔어요!"); b.setText(f"{r['tag']} 출시! (현재 {config.VERSION})\n\n{r['notes']}")
+            b = QMessageBox(self); b.setWindowFlag(Qt.WindowStaysOnTopHint, True); b.setWindowTitle("새 버전이 나왔어요!"); b.setText(f"{r['tag']} 출시! (현재 {config.VERSION})\n\n{r['notes']}")
             go = b.addButton("지금 업데이트" if r.get("auto") else "다운로드 열기", QMessageBox.AcceptRole); b.addButton("나중에", QMessageBox.RejectRole); b.exec()
             if b.clickedButton() is go:
                 if r.get("auto"): self.start_install(r)
                 else: webbrowser.open(r["url"])
-        elif manual: QMessageBox.information(self, "업데이트 확인", "최신 버전이에요")
+        elif manual: msgbox(self, QMessageBox.Information, "업데이트 확인", "최신 버전이에요")
 
 def _menu(win):
     from PySide6.QtWidgets import QMenu
