@@ -20,6 +20,7 @@ def main():
         if not bus.app_active and not bus.hold and game.s["setup_done"] and fg.allowed:   # 그림몬 창 안의 드래그는 거리로 안 침
             game.add_distance(cm)
     from geurimmon import permfix; permfix.run()
+    from geurimmon import autostart; autostart.refresh()          # 자동 실행이 켜져 있으면 지금 앱 경로로 다시 등록
     tracker = Tracker(on_move, lambda: game.s["device"]); tracker.start()
     app.applicationStateChanged.connect(lambda st: setattr(bus, "app_active", st == Qt.ApplicationActive))
     win = MainWindow(game, tracker, bus, updater, app); win.lock = lock; win.pet = PetWindow(game, win)
