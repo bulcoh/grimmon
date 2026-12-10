@@ -2,6 +2,7 @@ const json = (o, status = 200) =>
   new Response(JSON.stringify(o), { status, headers: { "Content-Type": "application/json" } });
 
 // 거리 이상치 필터: 마지막 갱신 이후 흐른 시간 대비 말이 안 되게 늘어난 거리는 '허용치까지만' 반영 (옛 기록/오프라인 누적은 시간이 흐른 만큼 인정)
+const ONLINE_MS = 150000;    // 이 시간(ms) 안에 핑이 온 사람만 접속 중 (핑 60초 간격 + 실패 한두 번 여유)
 const RATE_CM_S = 40, SLACK_CM = 3000, FIRST_MAX_CM = 2e6, DAY_MAX_CM = 4e5;
 async function clampCm(env, uid, cm, now) {
   const row = await env.DB.prepare("select cm, cm_at from b where uid=?").bind(uid).first();
@@ -38,19 +39,19 @@ export default {
 
     if (req.method === "GET" && url.pathname === "/live") {         // 지금 접속 중인 친구 uid + 게이지 꽉 참 여부 (읽기 전용, 가벼움. 종료한 친구를 빨리 지우는 용도)
       const uid = String(url.searchParams.get("uid") ?? "").slice(0, 64);
-      const { results } = await env.DB.prepare("select uid,gfull,gauge from b where room=? and last_seen>? and uid!=? limit 30").bind(room, Date.now() - 90000, uid).all();
+      const { results } = await env.DB.prepare("select uid,gfull,gauge from b where room=? and last_seen>? and uid!=? limit 30").bind(room, Date.now() - ONLINE_MS, uid).all();
       return json(results.map(r => ({ uid: r.uid, full: r.gfull ? 1 : 0, gauge: r.gauge })));
     }
     if (req.method === "GET" && url.pathname === "/fulls") {       // 지금 게이지가 꽉 찬 친구들 (읽기 전용. 눌러줘서 비워진 걸 다른 친구들이 빨리 알아채게)
-      const { results } = await env.DB.prepare("select uid,gauge from b where room=? and gfull=1 and last_seen>? limit 30").bind(room, Date.now() - 90000).all();
+      const { results } = await env.DB.prepare("select uid,gauge from b where room=? and gfull=1 and last_seen>? limit 30").bind(room, Date.now() - ONLINE_MS).all();
       return json(results);
     }
 
     if (req.method === "GET" && url.pathname === "/board") {
       const day = url.searchParams.get("day") || "";
       const q = url.searchParams.get("tab") === "today"
-        ? env.DB.prepare("select uid,name,cm,grid,day,today from b where room=? and day=? order by today desc limit 50").bind(room, day)
-        : env.DB.prepare("select uid,name,cm,grid,day,today from b where room=? order by cm desc limit 50").bind(room);
+        ? env.DB.prepare("select uid,name,cm,grid,gx,day,today from b where room=? and day=? order by today desc limit 50").bind(room, day)
+        : env.DB.prepare("select uid,name,cm,grid,gx,day,today from b where room=? order by cm desc limit 50").bind(room);
       const { results } = await q.all();
       return json(results);
     }
@@ -74,23 +75,25 @@ export default {
       if (!uid || grid.length !== 1024 || !(cm >= 0 && cm < 1e9)) return json({}, 400);
       if (await env.DB.prepare("select 1 from banned where uid=?").bind(uid).first()) return json({ friends: [], assist: "" });
       const now = Date.now(), cmc = await clampCm(env, uid, cm, now), gridc0 = String(d.gridc ?? ""), gridc = gridc0.length === 1024 ? gridc0 : "";   // 클릭했을 때 모습 (없으면 빈 값)
+      const gridf0 = String(d.gridf ?? ""), gridf = gridf0.length === 1024 ? gridf0 : "";
+      const gx0 = String(d.gx ?? ""), gx = (gx0.length <= 3075 && /^[0-9a-z.|]*$/.test(gx0) && gx0.split("|").every(x => x.length === 0 || x.length === 1024)) ? gx0 : "";   // 컬러 포함 그림 [기본|클릭|게이지] (컬러가 없으면 빈 값)   // 게이지 꽉 찼을 때 모습 (없으면 빈 값)
       await env.DB.prepare(
-        "insert into b(uid,name,cm,grid,day,today,last_seen,gfull,gauge,cm_at,room,gridc) values(?,?,?,?,?,?,?,?,?,?,?,?) on conflict(uid) do update set " +
-        "name=excluded.name, cm=max(cm, excluded.cm), grid=excluded.grid, day=excluded.day, today=excluded.today, last_seen=excluded.last_seen, gfull=excluded.gfull, gauge=excluded.gauge, cm_at=excluded.cm_at, room=excluded.room, gridc=excluded.gridc")
-        .bind(uid, name, cmc, grid, day, Math.min(today, DAY_MAX_CM), now, full, gauge, now, room, gridc).run();
+        "insert into b(uid,name,cm,grid,day,today,last_seen,gfull,gauge,cm_at,room,gridc,gridf,gx) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?) on conflict(uid) do update set " +
+        "name=excluded.name, cm=max(cm, excluded.cm), grid=excluded.grid, day=excluded.day, today=excluded.today, last_seen=excluded.last_seen, gfull=excluded.gfull, gauge=excluded.gauge, cm_at=excluded.cm_at, room=excluded.room, gridc=excluded.gridc, gridf=excluded.gridf, gx=excluded.gx")
+        .bind(uid, name, cmc, grid, day, Math.min(today, DAY_MAX_CM), now, full, gauge, now, room, gridc, gridf, gx).run();
       let assist = "";
       const me = await env.DB.prepare("select assist from b where uid=?").bind(uid).first();
       if (me && me.assist) {
         if (full) assist = String(me.assist);
         await env.DB.prepare("update b set assist='' where uid=?").bind(uid).run();
       }
-      const { results } = await env.DB.prepare("select uid,name,cm,grid,gfull,gauge,gridc from b where last_seen>? and uid!=? and room=? limit 30").bind(now - 90000, uid, room).all();
+      const { results } = await env.DB.prepare("select uid,name,cm,grid,gfull,gauge,gridc,gridf,gx from b where last_seen>? and uid!=? and room=? limit 30").bind(now - ONLINE_MS, uid, room).all();
       return json({ friends: results, assist });
     }
     if (req.method === "POST" && url.pathname === "/assist") {     // 친구가 꽉 찬 게이지를 대신 눌러줌
       let d; try { d = await req.json(); } catch { return json({}, 400); }
       const target = String(d.uid ?? "").slice(0, 64), name = String(d.name ?? "").slice(0, 12);
-      await env.DB.prepare("update b set assist=? where uid=? and gfull=1 and last_seen>? and room=?").bind(name || "친구", target, Date.now() - 90000, room).run();
+      await env.DB.prepare("update b set assist=? where uid=? and gfull=1 and last_seen>? and room=?").bind(name || "친구", target, Date.now() - ONLINE_MS, room).run();
       return json({ ok: 1 });
     }
     if (req.method === "POST" && url.pathname === "/bye") {        // 종료할 때: 즉시 오프라인 처리 (못 보내도 90초 뒤 자동으로 사라짐)
